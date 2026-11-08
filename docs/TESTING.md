@@ -23,9 +23,9 @@ Then reboot and run the tests (section 5).
 
 **Updating later:** run the same command again. It pulls the latest Renguin,
 refreshes the kernel patch if it changed, rebuilds only what changed, and
-reinstalls. The threads update (2026-11-07) changed the kernel patch, so the
-first run after it rebuilds and reinstalls the packages too; reboot
-afterwards.
+reinstalls. When the kernel patch changes (it did for threads and again for
+signals, both 2026-11-07), the first run afterwards rebuilds and reinstalls
+the packages too; reboot afterwards.
 
 Useful options:
 
@@ -198,7 +198,7 @@ library (`libc6-dev` on Debian/Ubuntu):
 ```sh
 cd /path/to/renguin/tests/linux/poc
 make                 # builds and brands everything
-./run-tests.sh .     # on Linux: 14 passed, 0 failed
+./run-tests.sh .     # on Linux: 16 passed, 0 failed
 ```
 
 | Program | What it exercises | Needs |
@@ -216,6 +216,8 @@ make                 # builds and brands everything
 | `libc` | **real static glibc**: printf, malloc, stdio files, exit status | nothing (glibc marks it Linux) |
 | `libc-pie` | the same as a **static PIE** (ET_DYN, random load address) | nothing |
 | `threads` | raw threads: `clone(CLONE_THREAD)` with `SETTLS`/`PARENT_SETTID`/`CHILD_CLEARTID`, `clone3`, `futex` wait/wake/bitset/timeouts/`CMP_REQUEUE`/`WAKE_OP`, robust lists, `set_tid_address`, inherited FPU rounding mode, `sched_getaffinity`, `getcpu` | brand |
+| `signals` | raw signals: `rt_sigaction` with a restorer, the Linux signal frame (arguments, siginfo, ucontext), `rt_sigreturn` restoring registers, XMM and MXCSR, masks and pending signals, `SA_NODEFER`/`SA_RESETHAND`, nesting, a `SIGSEGV` handler that edits the context, `sigaltstack`, syscall restart with and without `SA_RESTART` (wait4, a pipe read, nanosleep), `rt_sigsuspend`, `rt_sigtimedwait`, `rt_sigqueueinfo`, interval timers, a signal for one thread, faults that end the process even with the signal blocked or ignored, unhandled real-time signals, a handler's initial FPU state, AVX state across a handler | brand |
+| `libc-signals` | **glibc signals**: `signal`/`raise`, `sigqueue`, `siglongjmp` out of a `SIGSEGV` handler, `setitimer` + `pause`, `sigwait`, `pthread_kill`, `pthread_cancel`, `SA_ONSTACK` | nothing |
 | `pthread` | **glibc threads**: create/join, thread-local variables, mutexes, condition variables (also timed), `pthread_once`, semaphores, barriers, detached threads, robust mutexes | nothing |
 
 "brand" means the program has no Linux marker of its own, so `make` stamps
@@ -248,10 +250,12 @@ Open Terminal:
 ```sh
 cd ~/Desktop/renguin-tests
 ./hello ; echo $?            # expect: hello   then   42
-./run-tests.sh .             # expect: 14 passed, 0 failed
+./run-tests.sh .             # expect: 16 passed, 0 failed
 ./libc hi                    # expect: hello from libc, argc=2 hi  (exit 3)
 ./threads                    # expect: ok
 ./pthread                    # expect: eight result lines, then ok
+./signals                    # expect: ok
+./libc-signals               # expect: eight result lines, then ok
 grep -i "renguin\|personalit" /var/log/syslog
 ```
 
@@ -306,8 +310,13 @@ $L/bin/busybox sh -c 'echo hi from ash; ls /etc | wc -l; uname -m'
 $L/bin/busybox env | head -3
 ```
 
-Expected limits right now: signal handlers are accepted but never run, so
-an interactive shell's Ctrl-C handling and job control will misbehave.
+Signal handlers run now, so an interactive shell's Ctrl-C handling should
+work; job control (Ctrl-Z, `fg`) depends on terminal process-group support
+that hasn't been tested yet. Differences from Linux in signals: Linux
+real-time signals 42-64 (and `SIGSTKFLT`, `SIGPWR`) can be blocked but not
+delivered, as Haiku has only 8 real-time signals (they carry Linux 34-41).
+A Linux program that crashes ends with `SIGSEGV` (or `SIGILL`, `SIGFPE`,
+...) the Linux way, without Haiku's crash dialog.
 Threads work, with these differences from Linux: only the main thread can
 `execve` (Haiku's rule; others get `EPERM`), a main thread that calls
 `pthread_exit()` ends the whole process, and futexes are private to a
@@ -368,6 +377,7 @@ to "not an executable". That is a handy way to boot past a broken module.
 | `check-module.sh` fails | A Haiku API the module uses changed. Send the output. |
 | Linux programs stopped working after an update; syslog mentions an unresolved symbol in `renguin` | The module is newer than the installed kernel (the kernel patch changed). Run the install script without `--module-only`, then reboot. |
 | `threads` or `pthread` reported as timed out | A thread never woke up. Send its output and the syslog; `run-tests.sh` stops any test after 60 seconds. |
+| `signals` or `libc-signals` fails | The output names the first check that failed; send it with the syslog lines from that run. A crash there (KDL) points at the signal frame code: send the backtrace. |
 
 ## What was verified, and how
 
@@ -376,9 +386,9 @@ to "not an executable". That is a handy way to boot past a broken module.
   against Haiku `master` headers in kernel mode (`-Wall -Wextra`, no
   warnings). It also generates `asm_offsets.h` the way Haiku's build does and
   assembles the patched `interrupts.S`.
-- `tools/check-syscall-numbers.py` checks all 100 dispatched syscall numbers
+- `tools/check-syscall-numbers.py` checks all 110 dispatched syscall numbers
   against FreeBSD's `syscalls.master`.
-- All 14 test programs are built and pass on real Linux, establishing the
+- All 16 test programs are built and pass on real Linux, establishing the
   expected results (the thread tests 300 and 100 runs in a row);
   `strace` confirms every syscall they make is implemented.
 - `tools/futex-host-test/run.sh` runs the futex implementation itself
@@ -387,7 +397,7 @@ to "not an executable". That is a handy way to boot past a broken module.
   AddressSanitizer: wakeups, bitsets, requeues (including a requeued waiter
   timing out), `WAKE_OP`, timeouts against wakeups.
 - `tools/test-install-script.sh` runs the install script against a real
-  Haiku checkout with fake Haiku tools (16 checks, including upgrading from
+  Haiku checkout with fake Haiku tools (17 checks, including upgrading from
   each earlier patch).
 - **Not yet verified:** a full jam build with Haiku's cross-compiler, linking
   the module against `kernel.so`, and running on Haiku. That is this guide.

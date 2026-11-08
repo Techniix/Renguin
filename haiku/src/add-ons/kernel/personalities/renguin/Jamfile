@@ -20,5 +20,6 @@ if $(TARGET_ARCH) = x86_64 {
 		exec.cpp
 		threads.cpp
 		futex.cpp
+		signal.cpp
 	;
 }

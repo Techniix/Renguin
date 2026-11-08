@@ -82,8 +82,9 @@ if [ -n "$OLD" ]; then
 fi
 
 # Older versions of the patch in the tree: the one from 2026-11-06, and the
-# one the first install script shipped with (before threads).
-for rev in 06bf68a eec0ac2; do
+# one the first install script shipped with (before threads), and the
+# threads version (before signals).
+for rev in 06bf68a eec0ac2 6639a52; do
 	OLD=$(git -C "$HERE" show $rev:patches/haiku/0001-kernel-foreign-ABI-personality-hooks.patch 2>/dev/null)
 	[ -n "$OLD" ] || continue
 	cd "$T/haiku" && git reset -q && git checkout -q -- . \

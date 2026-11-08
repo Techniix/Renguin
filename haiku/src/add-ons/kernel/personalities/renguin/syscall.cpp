@@ -13,7 +13,8 @@
  * linux_fetch_syscall_args() / linux_set_syscall_retval()
  * (sys/amd64/linux/linux_sysvec.c).
  *
- * Handlers live in file.cpp, mem.cpp, misc.cpp, process.cpp and tty.cpp; this
+ * Handlers live in file.cpp, mem.cpp, misc.cpp, process.cpp, tty.cpp,
+ * exec.cpp, threads.cpp, futex.cpp and signal.cpp; this
  * file routes to them. Anything not implemented returns -ENOSYS and is logged
  * once per team and call number. The numbers are checked against
  * abi/linux_syscall_names.h (generated from FreeBSD's syscalls.master) by
@@ -59,6 +60,7 @@ enum {
 	LINUX_brk				= 12,
 	LINUX_rt_sigaction		= 13,
 	LINUX_rt_sigprocmask	= 14,
+	LINUX_rt_sigreturn		= 15,
 	LINUX_ioctl				= 16,
 	LINUX_pread64			= 17,
 	LINUX_pwrite64			= 18,
@@ -72,7 +74,11 @@ enum {
 	LINUX_madvise			= 28,
 	LINUX_dup				= 32,
 	LINUX_dup2				= 33,
+	LINUX_pause				= 34,
 	LINUX_nanosleep			= 35,
+	LINUX_getitimer			= 36,
+	LINUX_alarm				= 37,
+	LINUX_setitimer			= 38,
 	LINUX_getpid			= 39,
 	LINUX_clone				= 56,
 	LINUX_fork				= 57,
@@ -109,6 +115,10 @@ enum {
 	LINUX_getresgid			= 120,
 	LINUX_getpgid			= 121,
 	LINUX_getsid			= 124,
+	LINUX_rt_sigpending		= 127,
+	LINUX_rt_sigtimedwait	= 128,
+	LINUX_rt_sigqueueinfo	= 129,
+	LINUX_rt_sigsuspend		= 130,
 	LINUX_sigaltstack		= 131,
 	LINUX_prctl				= 157,
 	LINUX_arch_prctl		= 158,
@@ -136,6 +146,7 @@ enum {
 	LINUX_set_robust_list	= 273,
 	LINUX_get_robust_list	= 274,
 	LINUX_dup3				= 292,
+	LINUX_rt_tgsigqueueinfo	= 297,
 	LINUX_pipe2				= 293,
 	LINUX_prlimit64			= 302,
 	LINUX_getcpu			= 309,
@@ -192,6 +203,16 @@ renguin_syscall(struct iframe* frame)
 
 	TRACE("team %" B_PRId32 " call %" B_PRIu64 "\n",
 		thread_get_current_thread()->team->id, number);
+
+	// Restart state belongs to one call. Haiku never clears "always
+	// restart" once a call (sigwait) has set it, and the policy may be left
+	// from a call that was restarted without a handler running.
+	Thread* thread = thread_get_current_thread();
+	if ((thread->flags & THREAD_FLAGS_ALWAYS_RESTART_SYSCALL) != 0)
+		atomic_and(&thread->flags, ~THREAD_FLAGS_ALWAYS_RESTART_SYSCALL);
+	renguin_thread* threadData = (renguin_thread*)thread->personality_data;
+	if (threadData != NULL)
+		threadData->restart_policy = RENGUIN_RESTART_SYS;
 
 	switch (number) {
 		// --- I/O (file.cpp) ---
@@ -462,6 +483,37 @@ renguin_syscall(struct iframe* frame)
 		case LINUX_sigaltstack:
 			result = renguin_sys_sigaltstack(a1, a2);
 			break;
+		case LINUX_rt_sigreturn:
+			result = renguin_sys_rt_sigreturn();
+			break;
+		case LINUX_rt_sigpending:
+			result = renguin_sys_rt_sigpending(a1, a2);
+			break;
+		case LINUX_rt_sigsuspend:
+			result = renguin_sys_rt_sigsuspend(a1, a2);
+			break;
+		case LINUX_pause:
+			result = renguin_sys_pause();
+			break;
+		case LINUX_rt_sigtimedwait:
+			result = renguin_sys_rt_sigtimedwait(a1, a2, a3, a4);
+			break;
+		case LINUX_rt_sigqueueinfo:
+			result = renguin_sys_rt_sigqueueinfo((int64)(int32)a1, a2, a3);
+			break;
+		case LINUX_rt_tgsigqueueinfo:
+			result = renguin_sys_rt_tgsigqueueinfo((int64)(int32)a1,
+				(int64)(int32)a2, a3, a4);
+			break;
+		case LINUX_setitimer:
+			result = renguin_sys_setitimer(a1, a2, a3);
+			break;
+		case LINUX_getitimer:
+			result = renguin_sys_getitimer(a1, a2);
+			break;
+		case LINUX_alarm:
+			result = renguin_sys_alarm(a1);
+			break;
 
 		// --- Process creation (exec.cpp) ---
 		case LINUX_clone:
@@ -525,6 +577,27 @@ renguin_syscall(struct iframe* frame)
 			log_unimplemented(number);
 			result = -LX_ENOSYS;
 			break;
+	}
+
+	// Calls Linux restarts with ERESTARTSYS when a signal interrupts them
+	// before they transfer anything: again after the signal if it had no
+	// handler or an SA_RESTART one, EINTR otherwise. Haiku's own versions
+	// just fail with EINTR; Haiku's restartable calls (wait4, F_SETLKW)
+	// have set the flag already.
+	if (result == -LX_EINTR) {
+		switch (number) {
+			case LINUX_read:
+			case LINUX_write:
+			case LINUX_readv:
+			case LINUX_writev:
+			case LINUX_pread64:
+			case LINUX_pwrite64:
+			case LINUX_ioctl:
+			case LINUX_open:
+			case LINUX_openat:
+				renguin_set_restart(RENGUIN_RESTART_SYS, NULL);
+				break;
+		}
 	}
 
 	frame->ax = (uint64)result;

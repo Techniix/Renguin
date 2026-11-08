@@ -813,8 +813,8 @@ renguin_enter_userspace(Thread* thread, addr_t entry, addr_t stackPointer)
 
 	// Linux entry state (linux_exec_setregs()): rsp -> argc, rdx = 0 (no
 	// dynamic-linker exit hook), all other general registers 0, FS/GS base 0,
-	// clean flags. The FPU state is reset on the way out (CLEAR_FPU_STATE in
-	// x86_return_to_userland).
+	// clean flags. The FPU state is the initial one, loaded on the way out
+	// (x86_return_to_userland(), see renguin_reset_fpu_state() below).
 	iframe frame = {};
 	frame.type = IFRAME_TYPE_SYSCALL;
 	frame.ip = entry;
@@ -826,6 +826,9 @@ renguin_enter_userspace(Thread* thread, addr_t entry, addr_t stackPointer)
 	// Linux clears FS/GS base; libc sets FS via arch_prctl() during startup.
 	thread->user_local_storage = 0;
 	thread->arch_info.user_gs_base = 0;
+	// A new program starts with the initial FPU state, not whatever the
+	// thread last saved (it may have run a native program before).
+	renguin_reset_fpu_state(thread);
 
 	x86_initial_return_to_userland(thread, &frame);
 	return B_OK;

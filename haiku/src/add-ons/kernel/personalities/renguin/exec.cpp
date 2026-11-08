@@ -139,6 +139,8 @@ renguin_team_forked(Team* parent, Team* child)
 		thread_get_current_thread()->personality_data;
 	renguin_fork_request* request
 		= threadData != NULL ? threadData->fork_request : NULL;
+	data->fork_unmapped_blocked
+		= threadData != NULL ? threadData->unmapped_blocked : 0;
 	if (request != NULL) {
 		if ((request->flags & LX_CLONE_CHILD_SETTID) != 0)
 			data->fork_set_child_tid = request->child_tid;

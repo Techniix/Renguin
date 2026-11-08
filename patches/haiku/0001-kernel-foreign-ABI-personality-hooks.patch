@@ -1,9 +1,9 @@
 diff --git a/headers/private/kernel/foreign_personality.h b/headers/private/kernel/foreign_personality.h
 new file mode 100644
-index 0000000..8567677
+index 0000000..47c00fb
 --- /dev/null
 +++ b/headers/private/kernel/foreign_personality.h
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,170 @@
 +/*
 + * Copyright 2026, Renguin contributors.
 + * Distributed under the terms of the MIT License.
@@ -40,6 +40,8 @@ index 0000000..8567677
 +
 +
 +struct iframe;
++struct sigaction;
++struct signal_frame_data;
 +
 +
 +struct foreign_exec_args {
@@ -105,6 +107,18 @@ index 0000000..8567677
 +		// example a fork()ed child's main thread) right before it enters
 +		// userland for the first time. Haiku's own TLS setup is skipped for
 +		// such threads. May be NULL.
++
++	status_t		(*setup_signal_frame)(Thread* thread,
++						struct sigaction* action,
++						struct signal_frame_data* data);
++		// Called instead of arch_setup_signal_frame() when a thread of a
++		// team using this personality is to run a signal handler: builds the
++		// ABI's signal frame on the user stack and points the thread's user
++		// iframe at the handler.  data is what Haiku would have put into
++		// its own frame (signal info, the mask to restore, the syscall
++		// restart flags that were in effect). The handler's block mask is
++		// already set. May be NULL: such teams cannot run signal handlers
++		// (they have no commpage for Haiku's handler wrapper).
 +} foreign_personality_module_info;
 +
 +
@@ -133,6 +147,19 @@ index 0000000..8567677
 +
 +void		foreign_personality_syscall(struct iframe* frame);
 +	// called from the architecture's system call entry
++
++status_t	foreign_personality_setup_signal_frame(Thread* thread,
++				struct sigaction* action, struct signal_frame_data* data);
++	// called from setup_signal_frame() (signal.cpp) for threads with
++	// THREAD_FLAGS_FOREIGN_ABI
++
++void		foreign_personality_fault_signal(Thread* thread, int number,
++				int32 code, int32 error, void* address);
++	// Sends the signal for a fault (a bad memory access, an illegal
++	// instruction, ...) to a thread with THREAD_FLAGS_FOREIGN_ABI, the way
++	// Linux and FreeBSD do: if the signal is blocked or ignored, it is
++	// unblocked and its default action restored, so the program ends rather
++	// than faulting again forever, and Haiku's debugger is not called in.
 +
 +status_t	foreign_personality_user_atomic_test_and_set(int32* value,
 +				int32 newValue, int32 testAgainst, int32* _oldValue);
@@ -215,7 +242,7 @@ index 6a31c53..cf275cb 100644
  	thread.cpp
  	timer.cpp
 diff --git a/src/system/kernel/arch/x86/64/interrupts.S b/src/system/kernel/arch/x86/64/interrupts.S
-index d7b666c..64186ac 100644
+index d7b666c..31ef5dc 100644
 --- a/src/system/kernel/arch/x86/64/interrupts.S
 +++ b/src/system/kernel/arch/x86/64/interrupts.S
 @@ -393,6 +393,11 @@ FUNCTION(x86_64_syscall_entry):
@@ -286,6 +313,79 @@ index d7b666c..64186ac 100644
  .Lsyscall_stack_args:
  	// Some arguments are on the stack, work out what we need to copy. 6
  	// arguments (48 bytes) are already in registers.
+@@ -604,6 +658,27 @@ FUNCTION(x86_64_syscall_entry):
+ FUNCTION_END(x86_64_syscall_entry)
+ 
+ 
++// A thread entering userland for the first time (or after a modified frame)
++// gets cleared vector registers, except threads of foreign ABI teams (see
++// foreign_personality.h): they get the FPU state their personality prepared
++// in Thread::arch_info::user_fpu_state, e.g. the state inherited from the
++// parent. The registers can't be relied on here: x86-64 Haiku does not
++// switch FPU state between threads that are inside the kernel.
++#define RETURN_TO_USERLAND_FPU_STATE() \
++	testl	$THREAD_FLAGS_FOREIGN_ABI, THREAD_flags(%r12); \
++	jz		5f; \
++	movl	(gXsaveMask), %eax; \
++	movl	(gXsaveMask+4), %edx; \
++	leaq	THREAD_user_fpu_state(%r12), %rdi; \
++	CODEPATCH_START \
++	fxrstorq	(%rdi); \
++	CODEPATCH_END(ALTCODEPATCH_TAG_XRSTOR) \
++	jmp		6f; \
++5: \
++	CLEAR_FPU_STATE(); \
++6:
++
++
+ /*!	\fn void x86_return_to_userland(iframe* frame)
+ 	\brief Returns to the userland environment given by \a frame.
+ 
+@@ -630,7 +705,7 @@ FUNCTION(x86_return_to_userland):
+ 
+ 	UPDATE_THREAD_KERNEL_TIME()
+ 
+-	CLEAR_FPU_STATE()
++	RETURN_TO_USERLAND_FPU_STATE()
+ 
+ 	// Restore the frame and return.
+ 	RESTORE_IFRAME()
+@@ -654,7 +729,7 @@ FUNCTION(x86_return_to_userland):
+ 	movq	%rbp, %rdi
+ 	call	x86_init_user_debug_at_kernel_exit
+ 1:
+-	CLEAR_FPU_STATE()
++	RETURN_TO_USERLAND_FPU_STATE()
+ 
+ 	// Restore the frame and return.
+ 	RESTORE_IFRAME()
+diff --git a/src/system/kernel/arch/x86/arch_int.cpp b/src/system/kernel/arch/x86/arch_int.cpp
+index 8b88e37..924d9f9 100644
+--- a/src/system/kernel/arch/x86/arch_int.cpp
++++ b/src/system/kernel/arch/x86/arch_int.cpp
+@@ -12,6 +12,7 @@
+ 
+ 
+ #include <cpu.h>
++#include <foreign_personality.h>
+ #include <interrupts.h>
+ #include <kscheduler.h>
+ #include <team.h>
+@@ -215,8 +216,12 @@ x86_unexpected_exception(iframe* frame)
+ 		enable_interrupts();
+ 
+ 		// If the thread has a signal handler for the signal, we simply send it
+-		// the signal. Otherwise we notify the user debugger first.
+-		if ((sigaction(signalNumber, NULL, &action) == 0
++		// the signal. Otherwise we notify the user debugger first. Foreign ABI
++		// threads get their ABI's semantics (see foreign_personality.h).
++		if ((thread->flags & THREAD_FLAGS_FOREIGN_ABI) != 0) {
++			foreign_personality_fault_signal(thread, signalNumber, signalCode,
++				signalError, (void*)signalAddress);
++		} else if ((sigaction(signalNumber, NULL, &action) == 0
+ 				&& action.sa_handler != SIG_DFL
+ 				&& action.sa_handler != SIG_IGN)
+ 			|| user_debug_exception_occurred(type, signalNumber)) {
 diff --git a/src/system/kernel/arch/x86/arch_thread.cpp b/src/system/kernel/arch/x86/arch_thread.cpp
 index ba531e0..f605769 100644
 --- a/src/system/kernel/arch/x86/arch_thread.cpp
@@ -305,10 +405,10 @@ index ba531e0..f605769 100644
  	X86PagingStructures* activePagingStructures
 diff --git a/src/system/kernel/foreign_personality.cpp b/src/system/kernel/foreign_personality.cpp
 new file mode 100644
-index 0000000..640d65e
+index 0000000..80868bb
 --- /dev/null
 +++ b/src/system/kernel/foreign_personality.cpp
-@@ -0,0 +1,305 @@
+@@ -0,0 +1,355 @@
 +/*
 + * Copyright 2026, Renguin contributors.
 + * Distributed under the terms of the MIT License.
@@ -329,10 +429,13 @@ index 0000000..640d65e
 +
 +#include <arch/generic/user_memory.h>
 +#include <kernel.h>
++#include <ksignal.h>
 +#include <lock.h>
 +#include <syscalls.h>
++#include <team.h>
 +#include <thread.h>
 +#include <util/AutoLock.h>
++#include <util/ThreadAutoLock.h>
 +#include <vfs.h>
 +
 +
@@ -551,6 +654,14 @@ index 0000000..640d65e
 +		}
 +	}
 +
++#ifdef __x86_64__
++	// Foreign ABIs keep the FPU state across fork(), as Linux does. The
++	// child loads it on its way to userland (x86_return_to_userland()).
++	memcpy(childThread->arch_info.user_fpu_state,
++		thread_get_current_thread()->arch_info.user_fpu_state,
++		sizeof(childThread->arch_info.user_fpu_state));
++#endif
++
 +	// The child's thread has not run yet; it enters userland through
 +	// enter_userspace(), which checks this flag.
 +	atomic_or(&childThread->flags, THREAD_FLAGS_FOREIGN_ABI);
@@ -595,6 +706,45 @@ index 0000000..640d65e
 +
 +
 +status_t
++foreign_personality_setup_signal_frame(Thread* thread,
++	struct sigaction* action, struct signal_frame_data* data)
++{
++	const foreign_personality_module_info* personality
++		= thread->team->personality;
++	if (personality == NULL || personality->setup_signal_frame == NULL) {
++		// Haiku's own frame would need the commpage's handler wrapper,
++		// which foreign teams don't have. Don't run the handler.
++		return B_NOT_SUPPORTED;
++	}
++	return personality->setup_signal_frame(thread, action, data);
++}
++
++
++void
++foreign_personality_fault_signal(Thread* thread, int number, int32 code,
++	int32 error, void* address)
++{
++	Team* team = thread->team;
++	{
++		TeamLocker teamLocker(team);
++		struct sigaction& action = team->SignalActionFor(number);
++
++		InterruptsSpinLocker locker(team->signal_lock);
++		bool blocked
++			= (thread->sig_block_mask & SIGNAL_TO_MASK(number)) != 0;
++		if (blocked || action.sa_handler == SIG_IGN) {
++			action.sa_handler = SIG_DFL;
++			thread->sig_block_mask &= ~SIGNAL_TO_MASK(number);
++		}
++	}
++
++	Signal signal(number, code, error, team->id);
++	signal.SetAddress(address);
++	send_signal_to_thread(thread, signal, 0);
++}
++
++
++status_t
 +foreign_personality_user_atomic_test_and_set(int32* value, int32 newValue,
 +	int32 testAgainst, int32* _oldValue)
 +{
@@ -614,6 +764,61 @@ index 0000000..640d65e
 +	*_oldValue = oldValue;
 +	return B_OK;
 +}
+diff --git a/src/system/kernel/signal.cpp b/src/system/kernel/signal.cpp
+index c255d7c..77364fc 100644
+--- a/src/system/kernel/signal.cpp
++++ b/src/system/kernel/signal.cpp
+@@ -24,6 +24,7 @@
+ #include <cpu.h>
+ #include <core_dump.h>
+ #include <debug.h>
++#include <foreign_personality.h>
+ #include <kernel.h>
+ #include <kscheduler.h>
+ #include <sem.h>
+@@ -917,6 +918,11 @@ setup_signal_frame(Thread* thread, struct sigaction* action, Signal* signal,
+ 	// syscall_restart_return_value is filled in by the architecture specific
+ 	// code.
+ 
++	// Threads of foreign ABI teams (see foreign_personality.h) get the
++	// foreign ABI's signal frame.
++	if ((thread->flags & THREAD_FLAGS_FOREIGN_ABI) != 0)
++		return foreign_personality_setup_signal_frame(thread, action, &frameData);
++
+ 	return arch_setup_signal_frame(thread, action, &frameData);
+ }
+ 
+@@ -1049,9 +1055,11 @@ handle_signals(Thread* thread)
+ 		} else if (handler.sa_handler == SIG_DFL) {
+ 			// default signal behaviour
+ 
+-			// realtime signals are ignored by default
++			// realtime signals are ignored by default (foreign ABIs such as
++			// Linux end the process, as for any other signal)
+ 			if (signal->Number() >= SIGNAL_REALTIME_MIN
+-				&& signal->Number() <= SIGNAL_REALTIME_MAX) {
++				&& signal->Number() <= SIGNAL_REALTIME_MAX
++				&& (thread->flags & THREAD_FLAGS_FOREIGN_ABI) == 0) {
+ 				// notify the debugger
+ 				if (debugSignal)
+ 					notify_debugger(thread, signal, handler, false);
+@@ -2090,9 +2098,15 @@ sigaction_internal(int signal, const struct sigaction* act,
+ 
+ 	// Remove pending signal if it should now be ignored and remove pending
+ 	// signal for those signals whose default action is to ignore them.
++	// (Foreign ABIs such as Linux end the process on unhandled realtime
++	// signals, see handle_signals(), so those stay pending.)
++	sigset_t defaultIgnored = DEFAULT_IGNORE_SIGNALS;
++	if (team->personality != NULL)
++		defaultIgnored &= ~SIGNAL_RANGE_TO_MASK(SIGNAL_REALTIME_MIN,
++			SIGNAL_REALTIME_MAX);
+ 	if ((act && act->sa_handler == SIG_IGN)
+ 		|| (act && act->sa_handler == SIG_DFL
+-			&& (SIGNAL_TO_MASK(signal) & DEFAULT_IGNORE_SIGNALS) != 0)) {
++			&& (SIGNAL_TO_MASK(signal) & defaultIgnored) != 0)) {
+ 		InterruptsSpinLocker locker(team->signal_lock);
+ 
+ 		team->RemovePendingSignal(signal);
 diff --git a/src/system/kernel/team.cpp b/src/system/kernel/team.cpp
 index 91206d6..36402c0 100644
 --- a/src/system/kernel/team.cpp
@@ -776,3 +981,32 @@ index 9bc54cd..d4fbc97 100644
  
  		// Copy the fork args onto the stack and free them.
  		arch_fork_arg archArgs = *args->forkArgs;
+diff --git a/src/system/kernel/vm/vm.cpp b/src/system/kernel/vm/vm.cpp
+index b7c2b84..3279e1d 100644
+--- a/src/system/kernel/vm/vm.cpp
++++ b/src/system/kernel/vm/vm.cpp
+@@ -37,6 +37,7 @@
+ #include <fs/fd.h>
+ #include <heap.h>
+ #include <kernel.h>
++#include <foreign_personality.h>
+ #include <interrupts.h>
+ #include <lock.h>
+ #include <low_resource_manager.h>
+@@ -3806,9 +3807,14 @@ vm_page_fault(addr_t address, addr_t faultAddress, bool isWrite, bool isExecute,
+ 
+ 			// If the thread has a signal handler for SIGSEGV, we simply
+ 			// send it the signal. Otherwise we notify the user debugger
+-			// first.
++			// first. Foreign ABI threads get their ABI's semantics (see
++			// foreign_personality.h).
+ 			struct sigaction action;
+-			if ((sigaction(SIGSEGV, NULL, &action) == 0
++			if ((thread->flags & THREAD_FLAGS_FOREIGN_ABI) != 0) {
++				foreign_personality_fault_signal(thread, SIGSEGV,
++					status == B_PERMISSION_DENIED ? SEGV_ACCERR : SEGV_MAPERR,
++					EFAULT, (void*)address);
++			} else if ((sigaction(SIGSEGV, NULL, &action) == 0
+ 					&& action.sa_handler != SIG_DFL
+ 					&& action.sa_handler != SIG_IGN)
+ 				|| user_debug_exception_occurred(B_SEGMENT_VIOLATION,

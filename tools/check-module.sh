@@ -97,10 +97,13 @@ done
 
 # The kernel files the patch adds or changes, if the checkout is patched.
 if [ -f "$HAIKU/src/system/kernel/foreign_personality.cpp" ]; then
-	for f in foreign_personality.cpp team.cpp thread.cpp \
-			arch/x86/arch_thread.cpp; do
+	for f in foreign_personality.cpp team.cpp thread.cpp signal.cpp vm/vm.cpp \
+			arch/x86/arch_thread.cpp arch/x86/arch_int.cpp; do
 		if "$CXX" $FLAGS $INCLUDES -I"$HAIKU/src/system/kernel" \
 				-I"$HAIKU/src/system/kernel/arch/x86" \
+				-I"$HAIKU/src/system/kernel/device_manager" \
+				-I"$HAIKU/src/system/kernel/cache" \
+				-I"$HAIKU/src/system/kernel/vm" \
 				-c "$HAIKU/src/system/kernel/$f" 2>"$TMP/err"; then
 			echo "ok    $f (kernel)"
 		else

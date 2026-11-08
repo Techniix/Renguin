@@ -108,6 +108,18 @@ typedef struct {
 	// the heap area exists but its ID is not known yet (fork()ed child)
 
 
+// A Linux signal action as given to rt_sigaction() (the kernel's struct
+// sigaction on x86-64).
+struct renguin_sigaction {
+	uint64	handler;
+	uint64	flags;
+	uint64	restorer;
+	uint64	mask;
+};
+
+#define RENGUIN_NSIG	64		// Linux _NSIG
+
+
 // Per-team data owned by the personality, hung off Team::personality_data.
 struct renguin_team {
 	addr_t	executable_base;	// load bias of the main executable
@@ -127,6 +139,9 @@ struct renguin_team {
 		// thread's renguin_thread when it first runs
 	addr_t	fork_set_child_tid;	// clone(CLONE_CHILD_SETTID) in a fork()ed
 								// child: written when it first runs
+	uint64	fork_unmapped_blocked;
+		// the forking thread's blocked signals that have no Haiku number,
+		// for the child's main thread
 	uint64	fork_gs_base;		// parent's GS base, for a fork()ed child
 								// (Haiku's fork copies only the FS base)
 	image_id app_image;			// registered B_APP_IMAGE, or -1
@@ -137,11 +152,16 @@ struct renguin_team {
 	char	exe_path[B_PATH_NAME_LENGTH];
 		// host path of the executable (for /proc/self/exe)
 
-	mutex	lock;				// guards threads and the program break
-								// (brk_*)
+	mutex	lock;				// guards threads, the program break (brk_*)
+								// and sigactions
 	struct renguin_thread* threads;
 		// per-thread data of this team's threads (threads.cpp); freed with
 		// the team, whichever way its threads ended
+
+	struct renguin_sigaction sigactions[RENGUIN_NSIG + 1];
+		// what each rt_sigaction() asked for, by Linux signal number. Haiku
+		// holds the actions themselves (for signals it has a number for);
+		// this adds SA_RESTORER and the Linux flags and mask.
 };
 
 
@@ -160,6 +180,13 @@ struct renguin_thread {
 		// what clone() asked of _user_fork(), for renguin_team_forked()
 	bool		starting;			// created by clone(CLONE_THREAD), has not
 									// entered userland yet
+	bool		altstack_autodisarm;	// sigaltstack(SS_AUTODISARM)
+	uint8		restart_policy;		// RENGUIN_RESTART_*: how the current system
+									// call may be restarted after a signal
+	bool		forced_sigsegv;		// force_sigsegv() sent the thread to
+	addr_t		forced_sigsegv_ip;	// address 0; where it really was
+	uint64		unmapped_blocked;	// blocked Linux signals that have no Haiku
+									// number (Haiku keeps the rest)
 };
 
 
@@ -226,6 +253,43 @@ int64		renguin_sys_futex(uint64 address, uint64 op, uint64 value,
 				uint64 timeout, uint64 address2, uint64 value3);
 int32		renguin_futex_wake(team_id team, addr_t address, int32 count);
 	// wakes up to count waiters on a futex word of the given team
+
+// signal.cpp
+enum {
+	RENGUIN_RESTART_SYS = 0,
+		// Linux's ERESTARTSYS: restart if no handler runs, or the handler has
+		// SA_RESTART (Haiku's own rule)
+	RENGUIN_RESTART_NOHAND
+		// ERESTARTNOHAND/ERESTART_RESTARTBLOCK: restart only if no handler
+		// runs; a handler means EINTR (nanosleep, sigtimedwait)
+};
+void		renguin_set_restart(int policy, const bigtime_t* deadline);
+	// the current call was interrupted and may be restarted; a deadline is
+	// kept for the restarted call (renguin_restarted_deadline())
+bool		renguin_restarted_deadline(bigtime_t* _deadline);
+	// true, with the saved deadline, if this call is a restart
+status_t	renguin_setup_signal_frame(Thread* thread, struct sigaction* action,
+				struct signal_frame_data* data);
+void		renguin_reset_fpu_state(Thread* thread);
+	// the initial FPU state, loaded on the way to userland
+int64		renguin_sys_rt_sigaction(uint64 signal, uint64 action,
+				uint64 oldAction, uint64 sigsetSize);
+int64		renguin_sys_rt_sigprocmask(uint64 how, uint64 set, uint64 oldSet,
+				uint64 sigsetSize);
+int64		renguin_sys_rt_sigreturn();
+int64		renguin_sys_sigaltstack(uint64 stack, uint64 oldStack);
+int64		renguin_sys_rt_sigpending(uint64 set, uint64 sigsetSize);
+int64		renguin_sys_rt_sigsuspend(uint64 mask, uint64 sigsetSize);
+int64		renguin_sys_pause();
+int64		renguin_sys_rt_sigtimedwait(uint64 set, uint64 info, uint64 timeout,
+				uint64 sigsetSize);
+int64		renguin_sys_rt_sigqueueinfo(int64 pid, uint64 signal, uint64 info);
+int64		renguin_sys_rt_tgsigqueueinfo(int64 tgid, int64 tid, uint64 signal,
+				uint64 info);
+int64		renguin_sys_setitimer(uint64 which, uint64 newValue,
+				uint64 oldValue);
+int64		renguin_sys_getitimer(uint64 which, uint64 value);
+int64		renguin_sys_alarm(uint64 seconds);
 
 // syscall.cpp
 void		renguin_syscall(struct iframe* frame);
@@ -355,11 +419,6 @@ int64		renguin_sys_tgkill(int64 tgid, int64 tid, int64 signal);
 int64		renguin_sys_prlimit64(int64 pid, uint64 resource, uint64 newLimit,
 				uint64 oldLimit);
 int64		renguin_sys_umask(uint64 mask);
-int64		renguin_sys_rt_sigaction(uint64 signal, uint64 action,
-				uint64 oldAction, uint64 sigsetSize);
-int64		renguin_sys_rt_sigprocmask(uint64 how, uint64 set, uint64 oldSet,
-				uint64 sigsetSize);
-int64		renguin_sys_sigaltstack(uint64 stack, uint64 oldStack);
 int			renguin_signal_to_haiku(int linuxSignal);
 int			renguin_signal_from_haiku(int haikuSignal);
 

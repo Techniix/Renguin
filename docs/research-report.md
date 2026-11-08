@@ -619,12 +619,63 @@ from source.
     frame would carry that pointer into the new thread, where a signal
     handled before the first return to userland would read another thread's
     buffer. Renguin gives a new thread a copy of the caller's FPU state and
-    points the frame at it; `x86_64_thread_entry` loads it, and the way to
-    userland clears only the vector registers, so the thread inherits MXCSR
-    and the x87 control word as on Linux. For `fork()` the frame's pointer is
-    cleared during the call; the child starts with Haiku's initial FPU
-    state, as a native Haiku `fork()` child does (Linux would copy the
-    parent's). Found by an independent review pass. **\[V\]**
+    points the frame at it. For `fork()` the frame's pointer is cleared
+    during the call, and the kernel patch copies the parent's FPU state to
+    the child's thread. Both are loaded on the way to userland (finding 25),
+    so new threads and `fork()` children inherit the parent's FPU state, as
+    on Linux. Found by an independent review pass. **\[V\]**
+
+21. **Signal frames need one hook.** Haiku's `handle_signals()` already does
+    the bookkeeping Linux needs (choosing the signal, the handler's mask,
+    `SA_RESETHAND`, `SA_NODEFER`, default actions); only
+    `arch_setup_signal_frame()` is Haiku-specific (it enters a wrapper on the
+    commpage, which Linux teams don't have). The patch calls the
+    personality from `setup_signal_frame()` instead, with the data Haiku
+    prepared, including the syscall restart flags in effect. Renguin builds
+    Linux's `rt_sigframe` there and implements `rt_sigreturn` itself. Linux
+    handlers are registered as Haiku actions, so Haiku keeps deciding when
+    they run. **\[V\]**
+22. **Linux and Haiku restart system calls at different times.** Haiku
+    restarts after the handler returns, via its own restore-frame syscall;
+    Linux rewrites the saved context before the handler runs, so returning
+    re-issues the call. Renguin follows Linux (a `siglongjmp()` out of the
+    handler then never restarts anything, as on Linux). Haiku's `read()`
+    and `write()` never ask for a restart; Linux does (`ERESTARTSYS`), so the
+    dispatcher asks for one. `nanosleep` and `sigtimedwait` restart only when
+    no handler ran (`ERESTARTNOHAND`), with the original deadline. Haiku's
+    `THREAD_FLAGS_ALWAYS_RESTART_SYSCALL`, set by `sigwait`, is never cleared
+    once set; the dispatcher clears it on each call. **\[V\]**
+23. **Signal numbers 32 and 33.** glibc uses Linux 32 (`SIGCANCEL`) for
+    `pthread_cancel()` and 33 for `setxid`, and its handlers ignore the
+    signal unless `si_code` is `SI_TKILL` and `si_pid` is the caller's own.
+    Haiku's 31 and 32 (`SIGRESERVED1/2`) are unused, blockable and end the
+    team by default, as on Linux, so they carry Linux 32 and 33; `tgkill()`
+    sends with `SI_TKILL`. Haiku's 8 real-time signals carry Linux 34-41.
+    Haiku ignores unhandled real-time signals by default; Linux ends the
+    process, and the patch makes `handle_signals()` do that for foreign
+    teams. **\[V\]**
+24. **Faults with the signal blocked or ignored.** Haiku sends a fault's
+    signal (`vm_page_fault()`, `x86_unexpected_exception()`) like any other:
+    blocked, it stays pending and the instruction faults again forever;
+    with no handler, Haiku's debugger is called in (the crash dialog). Linux
+    and FreeBSD force such signals: unblocked, `SIG_IGN` reset, so the
+    process dies. The patch routes faults of foreign-ABI threads through
+    `foreign_personality_fault_signal()`, which does that. Renguin also uses
+    it when a signal frame can't be built: it undoes the handler's mask and
+    points the thread at address 0; the resulting fault raises `SIGSEGV`,
+    whose handler (if it can run) sees the real context with `si_code`
+    `SI_KERNEL`, as from Linux's `force_sigsegv()`. **\[V\]**
+25. **x86-64 Haiku doesn't switch FPU state between threads in the
+    kernel.** The user state is saved on kernel entry and restored on exit,
+    except on the first entry to userland (`x86_return_to_userland()`),
+    which only clears the vector registers: a new thread could inherit
+    another thread's MXCSR. For foreign threads the patch restores the
+    thread's saved state there instead. That gives Linux semantics: a new
+    thread or a `fork()` child inherits the parent's FPU state, a new
+    program and each signal handler start from the initial state, and
+    `rt_sigreturn` restores everything including AVX/AVX-512 state, which
+    the signal frame carries in full (found by the second review pass).
+    **\[V\]**
 
 ## Sources
 

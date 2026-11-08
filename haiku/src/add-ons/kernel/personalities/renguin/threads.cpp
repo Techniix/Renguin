@@ -243,6 +243,11 @@ renguin_create_thread(uint64 flags, uint64 newStack, uint64 parentTid,
 	if ((flags & LX_CLONE_CHILD_CLEARTID) != 0)
 		data->clear_child_tid = (addr_t)childTid;
 	data->starting = true;
+	// The blocked signals Haiku has no number for are inherited like the
+	// rest of the mask (which Haiku copies, below).
+	renguin_thread* parentData = (renguin_thread*)parent->personality_data;
+	if (parentData != NULL)
+		data->unmapped_blocked = parentData->unmapped_blocked;
 
 	// The register state the thread starts with. Freed by the new thread in
 	// enter_userspace(), or below if it is never started.
@@ -272,12 +277,12 @@ renguin_create_thread(uint64 flags, uint64 newStack, uint64 parentTid,
 	thread->arch_info.user_gs_base = parent->arch_info.user_gs_base;
 
 	// The floating-point state, as Linux's fpu_clone() copies it: the
-	// caller's, saved on entry to this system call. The new thread loads it
-	// when it first runs (x86_64_thread_entry); the way to userland then
-	// clears the vector registers, keeping the control state (MXCSR, x87
-	// control word), which C11 says a new thread inherits. The frame must
-	// point at the new thread's own buffer, not the caller's: a signal
-	// handled before the thread first reaches userland reads it.
+	// caller's, saved on entry to this system call. The kernel patch loads
+	// it on the thread's way to userland (x86_return_to_userland()), so the
+	// thread inherits it, including the control state (MXCSR, x87 control
+	// word) that C11 says a new thread inherits. The frame must point at the
+	// new thread's own buffer, not the caller's: a signal handled before the
+	// thread first reaches userland reads it.
 	memcpy(thread->arch_info.user_fpu_state, parent->arch_info.user_fpu_state,
 		sizeof(thread->arch_info.user_fpu_state));
 	forkArgs->iframe.fpu = thread->arch_info.user_fpu_state;
@@ -469,11 +474,15 @@ renguin_thread_entering_userspace(Thread* thread, bool forked)
 		teamData->fork_set_child_tid = 0;
 	}
 
-	if (teamData->fork_clear_child_tid != 0) {
+	if (teamData->fork_clear_child_tid != 0
+		|| teamData->fork_unmapped_blocked != 0) {
 		data = renguin_current_thread_data(true);
-		if (data != NULL)
+		if (data != NULL) {
 			data->clear_child_tid = teamData->fork_clear_child_tid;
+			data->unmapped_blocked = teamData->fork_unmapped_blocked;
+		}
 		teamData->fork_clear_child_tid = 0;
+		teamData->fork_unmapped_blocked = 0;
 	}
 }
 

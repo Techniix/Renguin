@@ -320,9 +320,15 @@ renguin_sys_nanosleep(uint64 request, uint64 remain)
 	if (status != B_OK)
 		return status == B_BAD_ADDRESS ? -LX_EFAULT : -LX_EINVAL;
 
-	bigtime_t until = system_time() + micros;
-	if (sleep_until(until) == B_INTERRUPTED)
+	// A restarted sleep (the signal had no handler) continues to the same
+	// end, as Linux's restart_block does.
+	bigtime_t until;
+	if (!renguin_restarted_deadline(&until))
+		until = system_time() + micros;
+	if (sleep_until(until) == B_INTERRUPTED) {
+		renguin_set_restart(RENGUIN_RESTART_NOHAND, &until);
 		return interrupted_sleep(remain, until);
+	}
 	return 0;
 }
 
@@ -352,7 +358,9 @@ renguin_sys_clock_nanosleep(uint64 clockId, uint64 flags, uint64 request,
 			return -LX_EINVAL;
 	}
 
+	renguin_restarted_deadline(&until);
 	if (sleep_until(until) == B_INTERRUPTED) {
+		renguin_set_restart(RENGUIN_RESTART_NOHAND, &until);
 		// Linux only reports the remaining time for relative sleeps.
 		return interrupted_sleep(absolute ? 0 : remain, until);
 	}

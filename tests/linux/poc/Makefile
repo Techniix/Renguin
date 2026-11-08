@@ -6,8 +6,8 @@
 CC ?= gcc
 RAWFLAGS = -O2 -ffreestanding -fno-stack-protector -fno-pie -nostdlib \
 	-static -no-pie -Wl,--build-id=none
-RAW = hello ebadf enosys exit xmm args mem fileio ids proc threads
-LIBC = libc libc-pie pthread
+RAW = hello ebadf enosys exit xmm args mem fileio ids proc threads signals
+LIBC = libc libc-pie pthread libc-signals
 PROGRAMS = $(RAW) $(LIBC)
 
 all: $(PROGRAMS) branded
@@ -30,13 +30,13 @@ branded: $(RAW) renguin-brand
 args mem: %: %.c
 	$(CC) $(RAWFLAGS) -o $@ $<
 
-fileio ids proc threads: %: %.c sys.h
+fileio ids proc threads signals: %: %.c sys.h
 	$(CC) $(RAWFLAGS) -o $@ $<
 
 libc: libc.c
 	$(CC) -O2 -static -o $@ $<
 
-pthread: pthread.c
+pthread libc-signals: %: %.c
 	$(CC) -O2 -static -pthread -o $@ $<
 
 # Static PIE: an ET_DYN executable with no interpreter, loaded at a random

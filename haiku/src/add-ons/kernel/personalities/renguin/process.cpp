@@ -4,7 +4,7 @@
  *
  * Linux process-level system calls: process and thread IDs, user and group
  * IDs, process groups and sessions, kill/tgkill, resource limits, umask, and
- * the (for now) inert signal-setup calls.
+ * the Linux <-> Haiku signal number mapping.
  *
  * IDs map directly (research report section 8): a Linux PID is the Haiku team
  * ID, a TID is the Haiku thread ID, and the main thread's ID equals the team's
@@ -12,10 +12,14 @@
  *
  * Signal numbers differ above SIGFPE on most entries; see kSignalMap.
  * FreeBSD keeps the same kind of table in sys/compat/linux/linux.c
- * (linux_to_bsd_signal()). Haiku has only 8 real-time signals (33-40), so
- * Linux real-time signals are mapped onto those; Linux 32 and 33, which glibc
- * reserves for thread cancellation and setxid, have no Haiku equivalent yet
- * (research report section 8, "Signals overall").
+ * (linux_to_bsd_signal()). Haiku has only 8 real-time signals (33-40):
+ * Linux's application real-time signals 34-41 (glibc's SIGRTMIN is 34) map
+ * onto those. Linux 32 and 33, which glibc uses internally for thread
+ * cancellation and setxid, map onto Haiku's unused SIGRESERVED1/2 (31, 32),
+ * whose default action, like Linux's, ends the process. Linux 16
+ * (SIGSTKFLT), 30 (SIGPWR) and 42-64 have no Haiku number (research report
+ * section 8, "Signals overall"). Handler setup and delivery are in
+ * signal.cpp.
  */
 
 
@@ -73,6 +77,8 @@ static const int kSignalMap[32] = {
 	SIGSYS,			// 31 SIGSYS
 };
 
+#define LX_SI_TKILL		(-6)
+
 // glibc reserves Linux 32 and 33; SIGRTMIN for applications is 34.
 static const int kLinuxFirstUserRealtime = 34;
 
@@ -82,6 +88,10 @@ renguin_signal_to_haiku(int linuxSignal)
 {
 	if (linuxSignal > 0 && linuxSignal < 32)
 		return kSignalMap[linuxSignal];
+	if (linuxSignal == LX_SIGRTMIN)
+		return SIGRESERVED1;
+	if (linuxSignal == LX_SIGRTMIN + 1)
+		return SIGRESERVED2;
 	if (linuxSignal >= kLinuxFirstUserRealtime && linuxSignal <= LX_NSIG) {
 		int haikuSignal = SIGNAL_REALTIME_MIN
 			+ (linuxSignal - kLinuxFirstUserRealtime);
@@ -101,6 +111,10 @@ renguin_signal_from_haiku(int haikuSignal)
 	}
 	if (haikuSignal >= SIGNAL_REALTIME_MIN && haikuSignal <= SIGNAL_REALTIME_MAX)
 		return kLinuxFirstUserRealtime + (haikuSignal - SIGNAL_REALTIME_MIN);
+	if (haikuSignal == SIGRESERVED1)
+		return LX_SIGRTMIN;
+	if (haikuSignal == SIGRESERVED2)
+		return LX_SIGRTMIN + 1;
 	return 0;
 }
 
@@ -272,72 +286,21 @@ renguin_sys_tgkill(int64 tgid, int64 tid, int64 signal)
 			return -LX_ESRCH;
 	}
 
-	return signal_status(_user_send_signal((int32)tid, haikuSignal, NULL,
-		SIGNAL_FLAG_SEND_TO_THREAD));
-}
-
-
-/*!	rt_sigaction: not yet implemented. Handlers are accepted but never run,
-	so default actions apply; reading reports SIG_DFL. Delivering Linux
-	signal frames (rt_sigframe, SA_RESTORER, rt_sigreturn) is the signal
-	stage, modeled on FreeBSD's linux_rt_sendsig() in
-	sys/amd64/linux/linux_sysvec.c.
-*/
-int64
-renguin_sys_rt_sigaction(uint64 signal, uint64 action, uint64 oldAction,
-	uint64 sigsetSize)
-{
-	if (sigsetSize != sizeof(uint64))
-		return -LX_EINVAL;
-	if (signal < 1 || signal > LX_NSIG)
-		return -LX_EINVAL;
-	if (action != 0 && (signal == LX_SIGKILL || signal == LX_SIGSTOP))
-		return -LX_EINVAL;
-
-	if (oldAction != 0) {
-		linux_sigaction old;
-		memset(&old, 0, sizeof(old));		// SIG_DFL
-		if (renguin_copy_out(oldAction, &old, sizeof(old)) != B_OK)
-			return -LX_EFAULT;
+	if (haikuSignal == 0) {
+		// existence and permission check only
+		return signal_status(_user_send_signal((int32)tid, 0, NULL,
+			SIGNAL_FLAG_SEND_TO_THREAD));
 	}
-	if (action != 0) {
-		linux_sigaction act;
-		if (renguin_copy_in(&act, action, sizeof(act)) != B_OK)
-			return -LX_EFAULT;
-	}
-	return 0;
-}
 
-
-int64
-renguin_sys_rt_sigprocmask(uint64 how, uint64 set, uint64 oldSet,
-	uint64 sigsetSize)
-{
-	if (sigsetSize != sizeof(uint64))
-		return -LX_EINVAL;
-	if (set != 0 && how > 2)		// SIG_BLOCK, SIG_UNBLOCK, SIG_SETMASK
-		return -LX_EINVAL;
-	if (oldSet != 0) {
-		uint64 empty = 0;
-		if (renguin_copy_out(oldSet, &empty, sizeof(empty)) != B_OK)
-			return -LX_EFAULT;
-	}
-	return 0;
-}
-
-
-int64
-renguin_sys_sigaltstack(uint64 stack, uint64 oldStack)
-{
-	(void)stack;
-	if (oldStack != 0) {
-		linux_stack old;
-		memset(&old, 0, sizeof(old));
-		old.ss_flags = 2;		// SS_DISABLE
-		if (renguin_copy_out(oldStack, &old, sizeof(old)) != B_OK)
-			return -LX_EFAULT;
-	}
-	return 0;
+	// Linux marks these signals SI_TKILL, and glibc relies on it: its
+	// pthread_cancel() and setxid handlers ignore signals that don't carry
+	// SI_TKILL and the caller's PID. Haiku's own sending path would say
+	// SI_USER, so the signal is built here; signal.cpp passes negative codes
+	// through to Linux unchanged.
+	Signal haikuSignalInfo(haikuSignal, LX_SI_TKILL, B_OK,
+		thread_get_current_thread()->team->id);
+	return signal_status(send_signal_to_thread_id((thread_id)tid,
+		haikuSignalInfo, B_CHECK_PERMISSION));
 }
 
 

@@ -3,10 +3,12 @@ from Techniix/Renguin branch stage5-libc-dynamic. All pass on real Linux.
 
 On Haiku with Renguin installed:
     cd renguin-tests
-    ./run-tests.sh .        -> expect "14 passed, 0 failed"
+    ./run-tests.sh .        -> expect "16 passed, 0 failed"
     ./libc hi               -> "hello from libc, argc=2 hi", exit status 3
     ./threads               -> "ok" (raw clone/futex threads)
     ./pthread               -> eight result lines, then "ok" (glibc threads)
+    ./signals               -> "ok" (raw signal delivery and rt_sigreturn)
+    ./libc-signals          -> eight result lines, then "ok" (glibc signals)
     grep -i "renguin\|personalit" /var/log/syslog
 
 Run from a writable directory: fileio and libc create and remove temp files.

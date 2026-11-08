@@ -27,17 +27,19 @@ facilities. Native Haiku programs never touch any of this.
 
 ## Project status
 
-**Stage 4 code-complete; Stage 5 (dynamic linking) loader in place; threads
-and futexes (stage 6) implemented. Waiting on the first boot on Haiku.**
+**Stage 4 code-complete, including signal handlers; Stage 5 (dynamic
+linking) loader in place; threads and futexes (stage 6) implemented. Waiting
+on the first boot on Haiku.**
 
 | Done | Waiting for first boot | Next |
 | --- | --- | --- |
+| Signals: handlers with Linux signal frames, `rt_sigreturn`, masks, `sigaltstack`, `sigsuspend`/`sigtimedwait`/`sigqueue`, Linux syscall-restart rules, interval timers and `alarm` | glibc `pthread_cancel`, `siglongjmp` from a fault handler | |
 | Threads: `clone(CLONE_THREAD)`, `clone3`, `futex` (wait/wake, bitsets, requeue, wake-op), robust lists, `set_tid_address` | glibc `pthread` programs: mutexes, condition variables, semaphores, barriers | |
 | Process creation: `fork`/`vfork`/process-style `clone`, `execve` (with `#!` scripts), `wait4` | Alpine's busybox shell running commands | |
-| Source-level research vs. FreeBSD + Haiku ([report](docs/research-report.md)) | Booting a patched Haiku and running the 14 tests ([guide](docs/TESTING.md)) | |
-| Kernel ABI-personality hooks (patch, applies to current `master`) | Real static glibc programs (`printf`, `malloc`, stdio) | Linux signal frames |
+| Source-level research vs. FreeBSD + Haiku ([report](docs/research-report.md)) | Booting a patched Haiku and running the 16 tests ([guide](docs/TESTING.md)) | |
+| Kernel ABI-personality hooks (patch, applies to current `master`) | Real static glibc programs (`printf`, `malloc`, stdio) | |
 | Linux ELF loader: static, static-PIE and dynamic (`ld-linux`/`ld-musl`), automatic Linux detection | Alpine's dynamically linked busybox from a Linux root | `poll`/`epoll`, sockets, `/proc` |
-| ~100 syscalls: memory, TLS, files and directories, descriptors, pipes, terminal `ioctl`s, ids, clocks, limits, `kill`/`tgkill` | | |
+| ~110 syscalls: memory, TLS, files and directories, descriptors, pipes, terminal `ioctl`s, ids, clocks, limits, `kill`/`tgkill` | | |
 | `/compat/linux`-style Linux root with FreeBSD-style path lookup | | |
 | Checked user-memory access; `load_image()` integration; `umask` | | |
 
@@ -109,9 +111,10 @@ haiku/src/add-ons/kernel/personalities/renguin/
   syscall.cpp                  Linux syscall dispatch
   file.cpp tty.cpp             files, directories, descriptors, terminal ioctls
   mem.cpp                      brk, mmap and friends
-  misc.cpp process.cpp         time, TLS, ids, signals, limits
+  misc.cpp process.cpp         time, TLS, ids, kill, limits
   exec.cpp                     fork, vfork, execve, wait4
   threads.cpp futex.cpp        threads (clone/clone3), futexes, robust lists
+  signal.cpp                   signal actions, masks, Linux signal frames, timers
   path.cpp                     the Linux root ("/compat/linux") lookup
   usermem.cpp                  checked user-memory access, scratch space
   abi/                       Linux constants/tables generated from FreeBSD (BSD-2)
@@ -164,8 +167,8 @@ section 13):
 1. ✅ Research and FreeBSD↔Haiku mapping
 2. ✅ Linux ELF recognition and ABI selection
 3. ✅ Minimal executable: `write` + `exit`
-4. 🟨 Core syscalls: memory, TLS, files, descriptors, tty, ids, time and
-   process creation done; signal delivery next
+4. ✅ Core syscalls: memory, TLS, files, descriptors, tty, ids, time,
+   process creation and signals
 5. 🟨 Dynamic linking: interpreter loading and the Linux root done; needs
    testing with Alpine (musl) and Debian (glibc) userlands
 6. 🟨 Threads and futexes done; epoll, `/proc` next

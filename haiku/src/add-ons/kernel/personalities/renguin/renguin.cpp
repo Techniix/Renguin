@@ -26,9 +26,16 @@ std_ops(int32 op, ...)
 {
 	switch (op) {
 		case B_MODULE_INIT:
+		{
+			status_t status = renguin_futex_init();
+			if (status != B_OK)
+				return status;
+			renguin_procfs_init();
 			dprintf("renguin: Linux x86-64 personality loaded\n");
 			return B_OK;
+		}
 		case B_MODULE_UNINIT:
+			renguin_futex_uninit();
 			return B_OK;
 		default:
 			return B_ERROR;
@@ -48,8 +55,18 @@ static foreign_personality_module_info sRenguinModule = {
 	renguin_load,
 	renguin_enter_userspace,
 	renguin_syscall,
-	renguin_team_released
+	renguin_team_released,
+	renguin_team_forked,
+	renguin_thread_entering_userspace,
+	renguin_setup_signal_frame
 };
+
+
+bool
+renguin_is_linux_team(Team* team)
+{
+	return team != NULL && team->personality == &sRenguinModule;
+}
 
 
 module_info* modules[] = {

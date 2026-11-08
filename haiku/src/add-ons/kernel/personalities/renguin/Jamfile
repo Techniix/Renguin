@@ -10,8 +10,20 @@ if $(TARGET_ARCH) = x86_64 {
 		loader.cpp
 		errno.cpp
 		syscall.cpp
+		usermem.cpp
+		path.cpp
 		mem.cpp
 		file.cpp
+		tty.cpp
 		misc.cpp
+		process.cpp
+		exec.cpp
+		threads.cpp
+		futex.cpp
+		signal.cpp
+		procfs.cpp
+		fsops.cpp
+		poll.cpp
+		sysinfo.cpp
 	;
 }

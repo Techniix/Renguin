@@ -1,9 +1,9 @@
 diff --git a/headers/private/kernel/foreign_personality.h b/headers/private/kernel/foreign_personality.h
 new file mode 100644
-index 0000000..7f1c388
+index 0000000..47c00fb
 --- /dev/null
 +++ b/headers/private/kernel/foreign_personality.h
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,170 @@
 +/*
 + * Copyright 2026, Renguin contributors.
 + * Distributed under the terms of the MIT License.
@@ -40,12 +40,15 @@ index 0000000..7f1c388
 +
 +
 +struct iframe;
++struct sigaction;
++struct signal_frame_data;
 +
 +
 +struct foreign_exec_args {
 +	Team*			team;
 +	Thread*			thread;			// the team's main thread (the caller)
-+	const char*		path;
++	const char*		path;			// absolute, normalized path of the
++									// executable (symlinks resolved)
 +	char* const*	flat_args;		// kernel copy: arguments, NULL,
 +									// environment, NULL, then the strings
 +	uint32			arg_count;
@@ -92,6 +95,30 @@ index 0000000..7f1c388
 +	void			(*team_released)(Team* team);
 +		// The team stops using this personality: it executes a native
 +		// program, or it is being deleted. May be NULL.
++
++	status_t		(*team_forked)(Team* parent, Team* child);
++		// Called in the parent during fork(), after the child's address
++		// space has been copied and before its thread runs. Sets up
++		// child->personality_data. May be NULL: the child then starts
++		// without personality data.
++
++	void			(*thread_entering_userspace)(Thread* thread, bool forked);
++		// Called in a new thread of a team using this personality (for
++		// example a fork()ed child's main thread) right before it enters
++		// userland for the first time. Haiku's own TLS setup is skipped for
++		// such threads. May be NULL.
++
++	status_t		(*setup_signal_frame)(Thread* thread,
++						struct sigaction* action,
++						struct signal_frame_data* data);
++		// Called instead of arch_setup_signal_frame() when a thread of a
++		// team using this personality is to run a signal handler: builds the
++		// ABI's signal frame on the user stack and points the thread's user
++		// iframe at the handler.  data is what Haiku would have put into
++		// its own frame (signal info, the mask to restore, the syscall
++		// restart flags that were in effect). The handler's block mask is
++		// already set. May be NULL: such teams cannot run signal handlers
++		// (they have no commpage for Haiku's handler wrapper).
 +} foreign_personality_module_info;
 +
 +
@@ -110,8 +137,36 @@ index 0000000..7f1c388
 +
 +void		foreign_personality_team_released(Team* team);
 +
++status_t	foreign_personality_fork(Team* parent, Team* child,
++				Thread* childThread);
++	// fork(): gives the child the parent's personality, if any
++
++void		foreign_personality_thread_entering_userspace(Thread* thread,
++				bool forked);
++	// called from enter_userspace() for threads with THREAD_FLAGS_FOREIGN_ABI
++
 +void		foreign_personality_syscall(struct iframe* frame);
 +	// called from the architecture's system call entry
++
++status_t	foreign_personality_setup_signal_frame(Thread* thread,
++				struct sigaction* action, struct signal_frame_data* data);
++	// called from setup_signal_frame() (signal.cpp) for threads with
++	// THREAD_FLAGS_FOREIGN_ABI
++
++void		foreign_personality_fault_signal(Thread* thread, int number,
++				int32 code, int32 error, void* address);
++	// Sends the signal for a fault (a bad memory access, an illegal
++	// instruction, ...) to a thread with THREAD_FLAGS_FOREIGN_ABI, the way
++	// Linux and FreeBSD do: if the signal is blocked or ignored, it is
++	// unblocked and its default action restored, so the program ends rather
++	// than faulting again forever, and Haiku's debugger is not called in.
++
++status_t	foreign_personality_user_atomic_test_and_set(int32* value,
++				int32 newValue, int32 testAgainst, int32* _oldValue);
++	// For personalities: compare-and-swap on a 32-bit word of the current
++	// team's user memory (futexes). B_BAD_ADDRESS for kernel, misaligned or
++	// unmapped addresses. Modules cannot do this themselves, see
++	// foreign_personality.cpp.
 +
 +#ifdef __cplusplus
 +}
@@ -187,7 +242,7 @@ index 6a31c53..cf275cb 100644
  	thread.cpp
  	timer.cpp
 diff --git a/src/system/kernel/arch/x86/64/interrupts.S b/src/system/kernel/arch/x86/64/interrupts.S
-index d7b666c..64186ac 100644
+index d7b666c..31ef5dc 100644
 --- a/src/system/kernel/arch/x86/64/interrupts.S
 +++ b/src/system/kernel/arch/x86/64/interrupts.S
 @@ -393,6 +393,11 @@ FUNCTION(x86_64_syscall_entry):
@@ -258,6 +313,79 @@ index d7b666c..64186ac 100644
  .Lsyscall_stack_args:
  	// Some arguments are on the stack, work out what we need to copy. 6
  	// arguments (48 bytes) are already in registers.
+@@ -604,6 +658,27 @@ FUNCTION(x86_64_syscall_entry):
+ FUNCTION_END(x86_64_syscall_entry)
+ 
+ 
++// A thread entering userland for the first time (or after a modified frame)
++// gets cleared vector registers, except threads of foreign ABI teams (see
++// foreign_personality.h): they get the FPU state their personality prepared
++// in Thread::arch_info::user_fpu_state, e.g. the state inherited from the
++// parent. The registers can't be relied on here: x86-64 Haiku does not
++// switch FPU state between threads that are inside the kernel.
++#define RETURN_TO_USERLAND_FPU_STATE() \
++	testl	$THREAD_FLAGS_FOREIGN_ABI, THREAD_flags(%r12); \
++	jz		5f; \
++	movl	(gXsaveMask), %eax; \
++	movl	(gXsaveMask+4), %edx; \
++	leaq	THREAD_user_fpu_state(%r12), %rdi; \
++	CODEPATCH_START \
++	fxrstorq	(%rdi); \
++	CODEPATCH_END(ALTCODEPATCH_TAG_XRSTOR) \
++	jmp		6f; \
++5: \
++	CLEAR_FPU_STATE(); \
++6:
++
++
+ /*!	\fn void x86_return_to_userland(iframe* frame)
+ 	\brief Returns to the userland environment given by \a frame.
+ 
+@@ -630,7 +705,7 @@ FUNCTION(x86_return_to_userland):
+ 
+ 	UPDATE_THREAD_KERNEL_TIME()
+ 
+-	CLEAR_FPU_STATE()
++	RETURN_TO_USERLAND_FPU_STATE()
+ 
+ 	// Restore the frame and return.
+ 	RESTORE_IFRAME()
+@@ -654,7 +729,7 @@ FUNCTION(x86_return_to_userland):
+ 	movq	%rbp, %rdi
+ 	call	x86_init_user_debug_at_kernel_exit
+ 1:
+-	CLEAR_FPU_STATE()
++	RETURN_TO_USERLAND_FPU_STATE()
+ 
+ 	// Restore the frame and return.
+ 	RESTORE_IFRAME()
+diff --git a/src/system/kernel/arch/x86/arch_int.cpp b/src/system/kernel/arch/x86/arch_int.cpp
+index 8b88e37..924d9f9 100644
+--- a/src/system/kernel/arch/x86/arch_int.cpp
++++ b/src/system/kernel/arch/x86/arch_int.cpp
+@@ -12,6 +12,7 @@
+ 
+ 
+ #include <cpu.h>
++#include <foreign_personality.h>
+ #include <interrupts.h>
+ #include <kscheduler.h>
+ #include <team.h>
+@@ -215,8 +216,12 @@ x86_unexpected_exception(iframe* frame)
+ 		enable_interrupts();
+ 
+ 		// If the thread has a signal handler for the signal, we simply send it
+-		// the signal. Otherwise we notify the user debugger first.
+-		if ((sigaction(signalNumber, NULL, &action) == 0
++		// the signal. Otherwise we notify the user debugger first. Foreign ABI
++		// threads get their ABI's semantics (see foreign_personality.h).
++		if ((thread->flags & THREAD_FLAGS_FOREIGN_ABI) != 0) {
++			foreign_personality_fault_signal(thread, signalNumber, signalCode,
++				signalError, (void*)signalAddress);
++		} else if ((sigaction(signalNumber, NULL, &action) == 0
+ 				&& action.sa_handler != SIG_DFL
+ 				&& action.sa_handler != SIG_IGN)
+ 			|| user_debug_exception_occurred(type, signalNumber)) {
 diff --git a/src/system/kernel/arch/x86/arch_thread.cpp b/src/system/kernel/arch/x86/arch_thread.cpp
 index ba531e0..f605769 100644
 --- a/src/system/kernel/arch/x86/arch_thread.cpp
@@ -277,10 +405,10 @@ index ba531e0..f605769 100644
  	X86PagingStructures* activePagingStructures
 diff --git a/src/system/kernel/foreign_personality.cpp b/src/system/kernel/foreign_personality.cpp
 new file mode 100644
-index 0000000..ab74796
+index 0000000..80868bb
 --- /dev/null
 +++ b/src/system/kernel/foreign_personality.cpp
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,355 @@
 +/*
 + * Copyright 2026, Renguin contributors.
 + * Distributed under the terms of the MIT License.
@@ -299,11 +427,16 @@ index 0000000..ab74796
 +
 +#include <AutoDeleter.h>
 +
++#include <arch/generic/user_memory.h>
 +#include <kernel.h>
++#include <ksignal.h>
 +#include <lock.h>
 +#include <syscalls.h>
++#include <team.h>
 +#include <thread.h>
 +#include <util/AutoLock.h>
++#include <util/ThreadAutoLock.h>
++#include <vfs.h>
 +
 +
 +//#define TRACE_FOREIGN_PERSONALITY
@@ -407,9 +540,25 @@ index 0000000..ab74796
 +		return B_NOT_SUPPORTED;
 +	}
 +
-+	// Read the start of the executable. Failures are left for the native
-+	// path to report, which yields the same errors as before.
-+	int fd = _kern_open(-1, path, O_RDONLY, 0);
++	// The path comes from userland as given to exec()/load_image() and may
++	// be relative to the team's working directory (libroot passes "./hello"
++	// through unchanged). Resolve it in the team's I/O context; _kern_open()
++	// below would otherwise resolve it against the kernel's. Failures are
++	// left for the native path to report, which yields the same errors as
++	// before.
++	char* normalizedPath = (char*)malloc(B_PATH_NAME_LENGTH);
++	if (normalizedPath == NULL) {
++		release_team_personality(team, thread);
++		return B_NOT_SUPPORTED;
++	}
++	MemoryDeleter normalizedPathDeleter(normalizedPath);
++	if (vfs_normalize_path(path, normalizedPath, B_PATH_NAME_LENGTH, true,
++			false) != B_OK) {
++		release_team_personality(team, thread);
++		return B_NOT_SUPPORTED;
++	}
++
++	int fd = _kern_open(-1, normalizedPath, O_RDONLY, 0);
 +	if (fd < 0) {
 +		release_team_personality(team, thread);
 +		return B_NOT_SUPPORTED;
@@ -426,7 +575,7 @@ index 0000000..ab74796
 +	foreign_exec_args args = {};
 +	args.team = team;
 +	args.thread = thread;
-+	args.path = path;
++	args.path = normalizedPath;
 +	args.flat_args = flatArgs;
 +	args.arg_count = argCount;
 +	args.env_count = envCount;
@@ -451,8 +600,9 @@ index 0000000..ab74796
 +
 +	TRACE("%s claimed \"%s\"\n", personality->abi_name, path);
 +
-+	if (team->personality != personality)
-+		release_team_personality(team, NULL);
++	// Drop the state of the program being replaced, also when it used the
++	// same personality: the new program gets fresh personality data.
++	release_team_personality(team, NULL);
 +	team->personality = personality;
 +	atomic_or(&thread->flags, THREAD_FLAGS_FOREIGN_ABI);
 +
@@ -486,6 +636,49 @@ index 0000000..ab74796
 +}
 +
 +
++status_t
++foreign_personality_fork(Team* parent, Team* child, Thread* childThread)
++{
++	const foreign_personality_module_info* personality = parent->personality;
++	if (personality == NULL)
++		return B_OK;
++
++	child->personality = personality;
++	child->personality_data = NULL;
++	if (personality->team_forked != NULL) {
++		status_t status = personality->team_forked(parent, child);
++		if (status != B_OK) {
++			child->personality = NULL;
++			child->personality_data = NULL;
++			return status;
++		}
++	}
++
++#ifdef __x86_64__
++	// Foreign ABIs keep the FPU state across fork(), as Linux does. The
++	// child loads it on its way to userland (x86_return_to_userland()).
++	memcpy(childThread->arch_info.user_fpu_state,
++		thread_get_current_thread()->arch_info.user_fpu_state,
++		sizeof(childThread->arch_info.user_fpu_state));
++#endif
++
++	// The child's thread has not run yet; it enters userland through
++	// enter_userspace(), which checks this flag.
++	atomic_or(&childThread->flags, THREAD_FLAGS_FOREIGN_ABI);
++	return B_OK;
++}
++
++
++void
++foreign_personality_thread_entering_userspace(Thread* thread, bool forked)
++{
++	const foreign_personality_module_info* personality
++		= thread->team->personality;
++	if (personality != NULL && personality->thread_entering_userspace != NULL)
++		personality->thread_entering_userspace(thread, forked);
++}
++
++
 +void
 +foreign_personality_syscall(struct iframe* frame)
 +{
@@ -503,9 +696,131 @@ index 0000000..ab74796
 +	}
 +
 +	personality->syscall(frame);
++
++	// As the native syscall path does after every call: the restarted flag
++	// is valid for exactly one call. Haiku's restartable _user_* functions,
++	// which personalities may call, read it to pick up saved parameters.
++	if ((thread->flags & THREAD_FLAGS_SYSCALL_RESTARTED) != 0)
++		atomic_and(&thread->flags, ~THREAD_FLAGS_SYSCALL_RESTARTED);
 +}
++
++
++status_t
++foreign_personality_setup_signal_frame(Thread* thread,
++	struct sigaction* action, struct signal_frame_data* data)
++{
++	const foreign_personality_module_info* personality
++		= thread->team->personality;
++	if (personality == NULL || personality->setup_signal_frame == NULL) {
++		// Haiku's own frame would need the commpage's handler wrapper,
++		// which foreign teams don't have. Don't run the handler.
++		return B_NOT_SUPPORTED;
++	}
++	return personality->setup_signal_frame(thread, action, data);
++}
++
++
++void
++foreign_personality_fault_signal(Thread* thread, int number, int32 code,
++	int32 error, void* address)
++{
++	Team* team = thread->team;
++	{
++		TeamLocker teamLocker(team);
++		struct sigaction& action = team->SignalActionFor(number);
++
++		InterruptsSpinLocker locker(team->signal_lock);
++		bool blocked
++			= (thread->sig_block_mask & SIGNAL_TO_MASK(number)) != 0;
++		if (blocked || action.sa_handler == SIG_IGN) {
++			action.sa_handler = SIG_DFL;
++			thread->sig_block_mask &= ~SIGNAL_TO_MASK(number);
++		}
++	}
++
++	Signal signal(number, code, error, team->id);
++	signal.SetAddress(address);
++	send_signal_to_thread(thread, signal, 0);
++}
++
++
++status_t
++foreign_personality_user_atomic_test_and_set(int32* value, int32 newValue,
++	int32 testAgainst, int32* _oldValue)
++{
++	// Modules cannot access user memory directly: the instructions that open
++	// it up (stac/clac with SMAP) are patched in at boot in the kernel image
++	// only. user_access() handles faults as user_memcpy() does.
++	if (!IS_USER_ADDRESS(value) || ((addr_t)value & (sizeof(int32) - 1)) != 0)
++		return B_BAD_ADDRESS;
++
++	int32 oldValue = 0;
++	if (!user_access([=, &oldValue] {
++			oldValue = atomic_test_and_set(value, newValue, testAgainst);
++		})) {
++		return B_BAD_ADDRESS;
++	}
++
++	*_oldValue = oldValue;
++	return B_OK;
++}
+diff --git a/src/system/kernel/signal.cpp b/src/system/kernel/signal.cpp
+index c255d7c..77364fc 100644
+--- a/src/system/kernel/signal.cpp
++++ b/src/system/kernel/signal.cpp
+@@ -24,6 +24,7 @@
+ #include <cpu.h>
+ #include <core_dump.h>
+ #include <debug.h>
++#include <foreign_personality.h>
+ #include <kernel.h>
+ #include <kscheduler.h>
+ #include <sem.h>
+@@ -917,6 +918,11 @@ setup_signal_frame(Thread* thread, struct sigaction* action, Signal* signal,
+ 	// syscall_restart_return_value is filled in by the architecture specific
+ 	// code.
+ 
++	// Threads of foreign ABI teams (see foreign_personality.h) get the
++	// foreign ABI's signal frame.
++	if ((thread->flags & THREAD_FLAGS_FOREIGN_ABI) != 0)
++		return foreign_personality_setup_signal_frame(thread, action, &frameData);
++
+ 	return arch_setup_signal_frame(thread, action, &frameData);
+ }
+ 
+@@ -1049,9 +1055,11 @@ handle_signals(Thread* thread)
+ 		} else if (handler.sa_handler == SIG_DFL) {
+ 			// default signal behaviour
+ 
+-			// realtime signals are ignored by default
++			// realtime signals are ignored by default (foreign ABIs such as
++			// Linux end the process, as for any other signal)
+ 			if (signal->Number() >= SIGNAL_REALTIME_MIN
+-				&& signal->Number() <= SIGNAL_REALTIME_MAX) {
++				&& signal->Number() <= SIGNAL_REALTIME_MAX
++				&& (thread->flags & THREAD_FLAGS_FOREIGN_ABI) == 0) {
+ 				// notify the debugger
+ 				if (debugSignal)
+ 					notify_debugger(thread, signal, handler, false);
+@@ -2090,9 +2098,15 @@ sigaction_internal(int signal, const struct sigaction* act,
+ 
+ 	// Remove pending signal if it should now be ignored and remove pending
+ 	// signal for those signals whose default action is to ignore them.
++	// (Foreign ABIs such as Linux end the process on unhandled realtime
++	// signals, see handle_signals(), so those stay pending.)
++	sigset_t defaultIgnored = DEFAULT_IGNORE_SIGNALS;
++	if (team->personality != NULL)
++		defaultIgnored &= ~SIGNAL_RANGE_TO_MASK(SIGNAL_REALTIME_MIN,
++			SIGNAL_REALTIME_MAX);
+ 	if ((act && act->sa_handler == SIG_IGN)
+ 		|| (act && act->sa_handler == SIG_DFL
+-			&& (SIGNAL_TO_MASK(signal) & DEFAULT_IGNORE_SIGNALS) != 0)) {
++			&& (SIGNAL_TO_MASK(signal) & defaultIgnored) != 0)) {
+ 		InterruptsSpinLocker locker(team->signal_lock);
+ 
+ 		team->RemovePendingSignal(signal);
 diff --git a/src/system/kernel/team.cpp b/src/system/kernel/team.cpp
-index 91206d6..78d8e30 100644
+index 91206d6..36402c0 100644
 --- a/src/system/kernel/team.cpp
 +++ b/src/system/kernel/team.cpp
 @@ -58,6 +58,7 @@
@@ -569,11 +884,32 @@ index 91206d6..78d8e30 100644
  	// Main stack area layout is currently as follows (starting from 0):
  	//
  	// size								| usage
+@@ -2239,6 +2272,12 @@ fork_team(void)
+ 	if (copy_images(parentTeam->id, team) != B_OK)
+ 		goto err5;
+ 
++	// Inherit a foreign ABI personality (see foreign_personality.h). On
++	// failure the team deletion releases whatever the personality set up.
++	status = foreign_personality_fork(parentTeam, team, thread);
++	if (status != B_OK)
++		goto err5;
++
+ 	// insert the team into its parent and the teams hash
+ 	parentTeam->LockTeamAndProcessGroup();
+ 	team->Lock();
 diff --git a/src/system/kernel/thread.cpp b/src/system/kernel/thread.cpp
-index 9bc54cd..2887cb1 100644
+index 9bc54cd..d4fbc97 100644
 --- a/src/system/kernel/thread.cpp
 +++ b/src/system/kernel/thread.cpp
-@@ -291,6 +291,7 @@ Thread::Thread(const char* name, thread_id threadID, struct cpu_ent* cpu)
+@@ -34,6 +34,7 @@
+ #include <cpu.h>
+ #include <elf.h>
+ #include <interrupts.h>
++#include <foreign_personality.h>
+ #include <kimage.h>
+ #include <kscheduler.h>
+ #include <ksignal.h>
+@@ -291,6 +292,7 @@ Thread::Thread(const char* name, thread_id threadID, struct cpu_ent* cpu)
  	user_stack_area(-1),
  	user_stack_base(0),
  	user_local_storage(0),
@@ -581,3 +917,96 @@ index 9bc54cd..2887cb1 100644
  	kernel_errno(0),
  	user_time(0),
  	kernel_time(0),
+@@ -738,7 +740,13 @@ remove_thread_from_team(Team *team, Thread *thread)
+ static status_t
+ enter_userspace(Thread* thread, UserThreadEntryArguments* args)
+ {
+-	status_t error = arch_thread_init_tls(thread);
++	// Threads of foreign ABI teams (see foreign_personality.h) manage their
++	// thread pointer themselves: a fork()ed child keeps its parent's, and
++	// Haiku's TLS slots must not be written into the foreign ABI's thread
++	// block.
++	const bool foreignABI = (thread->flags & THREAD_FLAGS_FOREIGN_ABI) != 0;
++
++	status_t error = foreignABI ? B_OK : arch_thread_init_tls(thread);
+ 	if (error != B_OK) {
+ 		dprintf("Failed to init TLS for new userland thread \"%s\" (%" B_PRId32
+ 			")\n", thread->name, thread->id);
+@@ -754,8 +762,11 @@ enter_userspace(Thread* thread, UserThreadEntryArguments* args)
+ 	userThread->pthread = args->pthread;
+ 	userThread->flags = 0;
+ 	userThread->wait_status = B_OK;
++	// Native code undefers signals itself (libroot does after fork()); foreign
++	// ABI code never will.
+ 	userThread->defer_signals
+-		= (args->flags & THREAD_CREATION_FLAG_DEFER_SIGNALS) != 0 ? 1 : 0;
++		= !foreignABI && (args->flags & THREAD_CREATION_FLAG_DEFER_SIGNALS) != 0
++			? 1 : 0;
+ 	userThread->pending_signals = 0;
+ 	arch_cpu_disable_user_access();
+ 
+@@ -766,19 +777,28 @@ enter_userspace(Thread* thread, UserThreadEntryArguments* args)
+ 	tls[TLS_THREAD_ID_SLOT] = thread->id;
+ 	tls[TLS_USER_THREAD_SLOT] = (addr_t)thread->user_thread;
+ 
++	if (foreignABI) {
++		foreign_personality_thread_entering_userspace(thread,
++			args->forkArgs != NULL);
++	}
++
+ 	if (args->forkArgs == NULL) {
+-		if (user_memcpy((void*)thread->user_local_storage, tls, sizeof(tls)) != B_OK)
++		if (!foreignABI && user_memcpy((void*)thread->user_local_storage, tls,
++				sizeof(tls)) != B_OK) {
+ 			return B_BAD_ADDRESS;
++		}
+ 	} else {
+ 		// This is a fork()ed thread.
+ 
+ 		// Update select TLS values, do not clear the whole array.
+-		arch_cpu_enable_user_access();
+-		addr_t* userTls = (addr_t*)thread->user_local_storage;
+-		ASSERT(userTls[TLS_BASE_ADDRESS_SLOT] == thread->user_local_storage);
+-		userTls[TLS_THREAD_ID_SLOT] = tls[TLS_THREAD_ID_SLOT];
+-		userTls[TLS_USER_THREAD_SLOT] = tls[TLS_USER_THREAD_SLOT];
+-		arch_cpu_disable_user_access();
++		if (!foreignABI) {
++			arch_cpu_enable_user_access();
++			addr_t* userTls = (addr_t*)thread->user_local_storage;
++			ASSERT(userTls[TLS_BASE_ADDRESS_SLOT] == thread->user_local_storage);
++			userTls[TLS_THREAD_ID_SLOT] = tls[TLS_THREAD_ID_SLOT];
++			userTls[TLS_USER_THREAD_SLOT] = tls[TLS_USER_THREAD_SLOT];
++			arch_cpu_disable_user_access();
++		}
+ 
+ 		// Copy the fork args onto the stack and free them.
+ 		arch_fork_arg archArgs = *args->forkArgs;
+diff --git a/src/system/kernel/vm/vm.cpp b/src/system/kernel/vm/vm.cpp
+index b7c2b84..3279e1d 100644
+--- a/src/system/kernel/vm/vm.cpp
++++ b/src/system/kernel/vm/vm.cpp
+@@ -37,6 +37,7 @@
+ #include <fs/fd.h>
+ #include <heap.h>
+ #include <kernel.h>
++#include <foreign_personality.h>
+ #include <interrupts.h>
+ #include <lock.h>
+ #include <low_resource_manager.h>
+@@ -3806,9 +3807,14 @@ vm_page_fault(addr_t address, addr_t faultAddress, bool isWrite, bool isExecute,
+ 
+ 			// If the thread has a signal handler for SIGSEGV, we simply
+ 			// send it the signal. Otherwise we notify the user debugger
+-			// first.
++			// first. Foreign ABI threads get their ABI's semantics (see
++			// foreign_personality.h).
+ 			struct sigaction action;
+-			if ((sigaction(SIGSEGV, NULL, &action) == 0
++			if ((thread->flags & THREAD_FLAGS_FOREIGN_ABI) != 0) {
++				foreign_personality_fault_signal(thread, SIGSEGV,
++					status == B_PERMISSION_DENIED ? SEGV_ACCERR : SEGV_MAPERR,
++					EFAULT, (void*)address);
++			} else if ((sigaction(SIGSEGV, NULL, &action) == 0
+ 					&& action.sa_handler != SIG_DFL
+ 					&& action.sa_handler != SIG_IGN)
+ 				|| user_debug_exception_occurred(B_SEGMENT_VIOLATION,

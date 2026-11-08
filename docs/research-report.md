@@ -485,6 +485,237 @@ This carries no `PT_INTERP`, no GNU note and `EI_OSABI` 0, so it exercises the e
 - [ ] Where should the Linux root live on disk, and what should the opt-in for static musl binaries look like (launcher, file attribute, or both)?
 - [ ] Is a Haiku x86-64 VM with serial console available for automated test runs?
 
+## 16. Findings during implementation (November 2026)
+
+Facts established while writing the Stage 4–5 code against Haiku `master`
+`fd8aec24` (2026-11-06). Each one changed the design. All are **\[V\]**, read
+from source.
+
+1. **Haiku's `_user_*` calls reject kernel buffers.** `_user_map_file()`
+   (`vm/vm.cpp`) requires its name and address arguments to be user pointers;
+   so do `_user_read_stat()` and `_user_read_link()` (`fs/vfs.cpp`, for the
+   stat buffer and the size pointer) and `_user_snooze_etc()` (`thread.cpp`,
+   for the remaining time). The first Stage 4 handlers passed kernel pointers
+   and would have failed with `B_BAD_ADDRESS` on every call. This settles the
+   **\[U\]** in section 7. Renguin now uses three techniques:
+   - Haiku's kernel-side entry points with `kernel = false` where they are
+     exported: `vfs_read_stat()`, `vm_create_anonymous_area()`.
+   - For file mappings, `dup_foreign_fd()` (`fs/fd.cpp`) moves the program's
+     FD into the kernel I/O context for `vm_map_file()`.
+   - Otherwise, scratch space in the calling thread's user stack below the
+     128-byte red zone (`usermem.cpp`), the region signal frames use. This is
+     the Haiku counterpart of FreeBSD passing `UIO_SYSSPACE` to its `kern_*`
+     functions.
+2. **`user_memcpy()` accepts kernel addresses.** `validate_memory_range()`
+   (`vm/vm.cpp`) only rejects ranges that straddle the user/kernel boundary;
+   Haiku's own syscalls check `IS_USER_ADDRESS()` first. Every Renguin
+   handler now goes through `renguin_copy_in()`/`renguin_copy_out()`, which do
+   the same checks (FreeBSD's `copyin()`/`copyout()`). The `ids` test checks
+   that kernel pointers get `EFAULT`.
+3. **Haiku's kernel does not apply `umask`.** libroot keeps it in userland
+   (`posix/sys/umask.c`, `__gUmask`) and masks modes itself
+   (`posix/fcntl.cpp`, `posix/sys/mkdir.c`). Linux programs never run libroot,
+   so Renguin keeps a per-team umask, seeded from the exec arguments.
+4. **`load_image()` waits for the loader.** With `B_WAIT_TILL_LOADED`
+   (`load_image_internal()` in `team.cpp`) the parent sleeps until
+   `notify_loading_app()` (`image.cpp`) runs, which runtime_loader triggers
+   through `_kern_image_relocated()` on the app image. A Linux program never
+   runs runtime_loader, so Tracker and other `load_image()` callers would have
+   hung. Renguin registers the executable as a `B_APP_IMAGE` and calls
+   `_user_image_relocated()` before entering userland.
+5. **Building an add-on does not put it in the image.** The image lists kernel
+   add-ons explicitly (`build/jam/packages/Haiku`). The module search order
+   (`kModulePaths` in `module.cpp`) is system, then system non-packaged, then
+   user add-ons, and safe mode's "disable user add-ons" skips the
+   non-packaged ones. Installing Renguin under
+   `/boot/system/non-packaged/add-ons/kernel/personalities/` (through
+   `UserBuildConfig`) makes module-only updates a file copy and gives a safe
+   way to boot without it.
+6. **Linux detection without branding.** Probing follows section 6 with one
+   change: a `PT_INTERP` that is not a known Linux interpreter falls through
+   to the OS/ABI byte and the `NT_GNU_ABI_TAG` note instead of rejecting.
+   That makes the unresolved runtime_loader-string question moot, and it
+   catches unusual Linux interpreters such as Nix's. Static glibc programs carry
+   `EI_OSABI = GNU` and the ABI note, so only libc-free and static musl
+   programs need `renguin-brand`.
+7. **Absolute symlinks in the Linux root.** Debian's
+   `/lib64/ld-linux-x86-64.so.2` is an absolute symlink. Haiku's VFS would
+   resolve it against the real root, so `path.cpp` walks paths component by
+   component inside the Linux root, as `linux_emul_convpath()` effectively
+   did. `/dev` is always Haiku's, standing in for FreeBSD's devfs mount at
+   `/compat/linux/dev`.
+8. **termios is mostly bit-compatible.** `c_iflag` and `c_oflag` bits match,
+   and `c_lflag` matches up to `TOSTOP`. `c_cflag` differs only in `CSIZE`,
+   the baud rates above 38400 and `CRTSCTS`. Haiku shares `VMIN`/`VTIME` with
+   `VEOF`/`VEOL` (`posix/termios.h`).
+9. **CPU-time clocks need `time_lock`.** `Team::CPUTime()` documents this
+   requirement; Renguin uses `user_timer_get_clock()` (`UserTimer.cpp`), which
+   takes the lock.
+
+10. **Exec paths arrive unresolved.** libroot passes the program path to
+    `_kern_exec()`/`_kern_load_image()` as the program gave it (`./hello`
+    stays relative). runtime_loader resolves it in userland. A kernel hook
+    must resolve it in the team's I/O context (`vfs_normalize_path(...,
+    kernel = false)`); `_kern_open()` would resolve it against the kernel's
+    root.
+11. **libroot's exec checks before the kernel.** `__test_executable()` asks
+    runtime_loader's `test_executable()` (`runtime_loader.cpp`), which
+    accepts any ELF64 file with a nonzero entry point (no OS/ABI check). So
+    Linux programs reach the kernel from Haiku shells, and `#!` scripts are a
+    libroot feature that Renguin has to provide for Linux programs.
+12. **Directories opened with `open()` can't be listed.** A Haiku FD from
+    `open()` on a directory uses `sFileOps`, whose `read_dir` is NULL
+    (`fs/vfs.cpp`). Haiku's own `fdopendir()` re-opens it with
+    `_kern_open_dir(fd, NULL)` and `dup2()`s it back; Renguin's `openat()`
+    does the same, so `opendir()` plus `getdents64` works.
+13. **What `fork()` needs from the kernel.** `fork_team()` copies the FS
+    base, the signal mask and the images, but not the personality. The
+    child's `enter_userspace()` would also reset the FS base
+    (`arch_thread_init_tls()`), write Haiku TLS slots 1 and 2 (glibc's `dtv`
+    and `self`), and leave signals deferred until libroot undefers them. The
+    patch's fork hook and the foreign-ABI case in `enter_userspace()` cover
+    all of this.
+14. **Haiku programs have no `PT_INTERP`.** Haiku links executables with
+    `-shared` (buildtools `gcc/config/i386/haiku64.h`, `LINK_SPEC`); the
+    kernel loads runtime_loader itself. All of them have `PT_DYNAMIC`
+    (libroot.so), which is what the scoped fallback brand relies on.
+15. **Restarted syscalls.** The native entry clears
+    `THREAD_FLAGS_SYSCALL_RESTARTED` after every call (`interrupts.S`);
+    restartable calls such as `_user_wait_for_child()` read it. The foreign
+    path now clears it too.
+16. **Modules can't open up user memory themselves.** On CPUs with SMAP,
+    `arch_cpu_enable_user_access()` is a `stac` instruction that the kernel
+    patches in at boot (`arch_altcodepatch.cpp`), and only in the kernel
+    image: in a module it stays a 3-byte NOP, so a direct user access faults.
+    Module code must go through kernel functions (`user_memcpy()` and
+    friends). Haiku has no exported atomic operation on user memory on x86
+    (the `_user_atomic_*` calls exist only on ARM; `user_mutex.cpp` keeps its
+    own static helpers), so the patch adds one:
+    `foreign_personality_user_atomic_test_and_set()`, used for robust futexes
+    and `FUTEX_WAKE_OP`. **\[V\]**
+17. **Creating a Linux thread needs no new kernel interface.** Section 8
+    guessed that `ThreadCreationAttributes` would need a "caller-provided
+    stack" field. It doesn't: `thread_create_thread()` skips
+    `create_thread_user_stack()` when the passed-in `Thread` already has a
+    non-zero `user_stack_base`, and a `forkArgs` frame (as `fork_team()`
+    uses) starts the thread at the instruction after `clone()` with the new
+    stack pointer. The thread's FS/GS base, `THREAD_FLAGS_FOREIGN_ABI` and
+    per-thread data are set on the `Thread` before it is created suspended;
+    the TIDs are written before `resume_thread()`. **\[V\]**
+18. **Only the main thread may `exec`.** `exec_team()` returns
+    `B_NOT_ALLOWED` for any other thread, and Haiku ends a team when its main
+    thread exits. Linux allows both (the exec'ing thread takes over the
+    process; a main thread can `pthread_exit()` and leave the others
+    running). Neither is common; both are documented limits. **\[V\]**
+19. **Private and shared futexes never match on Linux.** Linux keys a shared
+    futex on private memory with an extra flag (`FUT_OFF_MMSHARED`), so a
+    `FUTEX_WAIT_PRIVATE` is not woken by a plain `FUTEX_WAKE` on the same
+    word. Renguin keys both by (team, address), which wakes in more cases,
+    never fewer. A test that mixed the two hung on real Linux about once in
+    30 runs; it now uses matching flags. **\[V\]**
+20. **The FPU state of new threads and fork children.** The foreign syscall
+    entry saves the user FPU state into the calling thread's
+    `user_fpu_state` and points the frame's `fpu` field at it; a copied
+    frame would carry that pointer into the new thread, where a signal
+    handled before the first return to userland would read another thread's
+    buffer. Renguin gives a new thread a copy of the caller's FPU state and
+    points the frame at it. For `fork()` the frame's pointer is cleared
+    during the call, and the kernel patch copies the parent's FPU state to
+    the child's thread. Both are loaded on the way to userland (finding 25),
+    so new threads and `fork()` children inherit the parent's FPU state, as
+    on Linux. Found by an independent review pass. **\[V\]**
+
+21. **Signal frames need one hook.** Haiku's `handle_signals()` already does
+    the bookkeeping Linux needs (choosing the signal, the handler's mask,
+    `SA_RESETHAND`, `SA_NODEFER`, default actions); only
+    `arch_setup_signal_frame()` is Haiku-specific (it enters a wrapper on the
+    commpage, which Linux teams don't have). The patch calls the
+    personality from `setup_signal_frame()` instead, with the data Haiku
+    prepared, including the syscall restart flags in effect. Renguin builds
+    Linux's `rt_sigframe` there and implements `rt_sigreturn` itself. Linux
+    handlers are registered as Haiku actions, so Haiku keeps deciding when
+    they run. **\[V\]**
+22. **Linux and Haiku restart system calls at different times.** Haiku
+    restarts after the handler returns, via its own restore-frame syscall;
+    Linux rewrites the saved context before the handler runs, so returning
+    re-issues the call. Renguin follows Linux (a `siglongjmp()` out of the
+    handler then never restarts anything, as on Linux). Haiku's `read()`
+    and `write()` never ask for a restart; Linux does (`ERESTARTSYS`), so the
+    dispatcher asks for one. `nanosleep` and `sigtimedwait` restart only when
+    no handler ran (`ERESTARTNOHAND`), with the original deadline. Haiku's
+    `THREAD_FLAGS_ALWAYS_RESTART_SYSCALL`, set by `sigwait`, is never cleared
+    once set; the dispatcher clears it on each call. **\[V\]**
+23. **Signal numbers 32 and 33.** glibc uses Linux 32 (`SIGCANCEL`) for
+    `pthread_cancel()` and 33 for `setxid`, and its handlers ignore the
+    signal unless `si_code` is `SI_TKILL` and `si_pid` is the caller's own.
+    Haiku's 31 and 32 (`SIGRESERVED1/2`) are unused, blockable and end the
+    team by default, as on Linux, so they carry Linux 32 and 33; `tgkill()`
+    sends with `SI_TKILL`. Haiku's 8 real-time signals carry Linux 34-41.
+    Haiku ignores unhandled real-time signals by default; Linux ends the
+    process, and the patch makes `handle_signals()` do that for foreign
+    teams. **\[V\]**
+24. **Faults with the signal blocked or ignored.** Haiku sends a fault's
+    signal (`vm_page_fault()`, `x86_unexpected_exception()`) like any other:
+    blocked, it stays pending and the instruction faults again forever;
+    with no handler, Haiku's debugger is called in (the crash dialog). Linux
+    and FreeBSD force such signals: unblocked, `SIG_IGN` reset, so the
+    process dies. The patch routes faults of foreign-ABI threads through
+    `foreign_personality_fault_signal()`, which does that. Renguin also uses
+    it when a signal frame can't be built: it undoes the handler's mask and
+    points the thread at address 0; the resulting fault raises `SIGSEGV`,
+    whose handler (if it can run) sees the real context with `si_code`
+    `SI_KERNEL`, as from Linux's `force_sigsegv()`. **\[V\]**
+25. **x86-64 Haiku doesn't switch FPU state between threads in the
+    kernel.** The user state is saved on kernel entry and restored on exit,
+    except on the first entry to userland (`x86_return_to_userland()`),
+    which only clears the vector registers: a new thread could inherit
+    another thread's MXCSR. For foreign threads the patch restores the
+    thread's saved state there instead. That gives Linux semantics: a new
+    thread or a `fork()` child inherits the parent's FPU state, a new
+    program and each signal handler start from the initial state, and
+    `rt_sigreturn` restores everything including AVX/AVX-512 state, which
+    the signal frame carries in full (found by the second review pass).
+    **\[V\]**
+
+26. **A `/proc` without a file system.** FreeBSD mounts linprocfs at
+    `/compat/linux/proc`. Haiku could take a file system add-on too, but the
+    paths only matter to Linux programs, so Renguin checks the *raw* path in
+    the calls that take paths (before the Linux-root lookup, which would
+    find Alpine's empty `/proc` directory) and generates the answer. Files
+    are generated at open time into an unlinked temporary file, so `read`,
+    `lseek`, `fstat` and `mmap` need no special cases; directories are FDs
+    on a placeholder directory that `getdents64` recognizes (by FD number
+    *and* node, since numbers are reused). Links into `/proc` from the
+    Linux root are caught by the root lookup in `path.cpp`. [V: compiled;
+    behavior pinned by `libc-procfs` on Linux]
+
+27. **`ppoll`/`pselect6` masks.** `_user_poll()`'s `sigMask` argument sets
+    `THREAD_FLAGS_OLD_SIGMASK`, which the kernel restores on its own exit
+    path, not through Renguin's Linux signal frames. Renguin instead uses
+    the mechanism of Haiku's `sigsuspend()`
+    (`Thread::sigsuspend_original_unblocked_mask`): `handle_signals()` then
+    puts the old mask into the handler's frame, so a handler the temporary
+    mask let through runs, and the old mask returns with `rt_sigreturn`,
+    as on Linux. [V: source; H: runtime]
+
+28. **Scratch space must stay inside the stack.** Haiku's `_user_*` calls
+    need user pointers; Renguin's scratch space below the stack pointer is
+    now bounded by the stack's own area (above its guard pages), because a
+    small thread stack or an alternate signal stack is only a few pages and
+    `user_memcpy()` would write into whatever lies below before reaching a
+    guard page. [V: source]
+
+29. **Partial progress and restarts.** Haiku's `_user_read()`/`_user_write()`
+    request a syscall restart whenever they are interrupted. A Linux call
+    that returns partial progress (`sendfile`, `readv`, `writev`) must cancel
+    that request, or the restart would discard what was already
+    transferred. [V: source]
+
+30. **Errors without a POSIX number.** `B_UNSUPPORTED` (a file system
+    without a hook, e.g. `preallocate`) has no POSIX errno; libroot's
+    `posix_fallocate()` reports it as `EOPNOTSUPP`, and so does Renguin,
+    because glibc only falls back to writing zeroes on `EOPNOTSUPP`. [V]
+
 ## Sources
 
 - FreeBSD source, commit `c502df9eb193`: [github.com/freebsd/freebsd-src](https://github.com/freebsd/freebsd-src/tree/main/sys/compat/linux)

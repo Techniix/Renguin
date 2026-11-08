@@ -13,5 +13,8 @@ tests/linux/poc/fileio
 tests/linux/poc/ids
 tests/linux/poc/libc
 tests/linux/poc/libc-pie
+tests/linux/poc/proc
+tests/linux/poc/threads
+tests/linux/poc/pthread
 tests/linux/poc/renguin-brand
 tests/linux/poc/branded

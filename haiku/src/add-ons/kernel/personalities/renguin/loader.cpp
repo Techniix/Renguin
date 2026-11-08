@@ -781,6 +781,7 @@ renguin_load(foreign_exec_args* args)
 	data->app_image = register_linux_image(team, args->fd, args->path,
 		B_APP_IMAGE, &executable);
 
+	renguin_team_threads_init(data);
 	team->personality_data = dataDeleter.Detach();
 	TRACE("loaded \"%s\": entry %#" B_PRIxADDR ", sp %#" B_PRIxADDR
 		", interpreter base %#" B_PRIxADDR "\n", args->path, args->entry,
@@ -834,8 +835,10 @@ renguin_enter_userspace(Thread* thread, addr_t entry, addr_t stackPointer)
 void
 renguin_team_released(Team* team)
 {
-	if (team->personality_data != NULL) {
-		free(team->personality_data);
+	renguin_team* data = (renguin_team*)team->personality_data;
+	if (data != NULL) {
+		renguin_team_threads_free(data);
+		free(data);
 		team->personality_data = NULL;
 	}
 }

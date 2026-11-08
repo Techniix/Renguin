@@ -3,9 +3,12 @@ from Techniix/Renguin branch stage5-libc-dynamic. All pass on real Linux.
 
 On Haiku with Renguin installed:
     cd renguin-tests
-    ./run-tests.sh .        -> expect "12 passed, 0 failed"
+    ./run-tests.sh .        -> expect "14 passed, 0 failed"
     ./libc hi               -> "hello from libc, argc=2 hi", exit status 3
+    ./threads               -> "ok" (raw clone/futex threads)
+    ./pthread               -> eight result lines, then "ok" (glibc threads)
     grep -i "renguin\|personalit" /var/log/syslog
 
 Run from a writable directory: fileio and libc create and remove temp files.
+A test that hangs is stopped after 60 seconds and reported as timed out.
 See docs/TESTING.md in the repository for the full guide.

@@ -71,15 +71,27 @@ check "fresh tree: tests copied, executable" '[ -x "$T/home/Desktop/renguin-test
 check "re-run: detects applied patch" 'grep -q "already applied" "$T/out"'
 check "re-run: skips configure" '! grep -q configure "$FAKELOG"'
 
-# An older version of the patch in the tree (the one from 2026-11-06).
-OLD=$(git -C "$HERE" show 06bf68a:patches/haiku/0001-kernel-foreign-ABI-personality-hooks.patch 2>/dev/null)
+# --module-only refuses to build against a tree with an outdated patch.
+OLD=$(git -C "$HERE" show eec0ac2:patches/haiku/0001-kernel-foreign-ABI-personality-hooks.patch 2>/dev/null)
 if [ -n "$OLD" ]; then
 	cd "$T/haiku" && git reset -q && git checkout -q -- . \
 		&& git clean -qfd -e generated.x86_64
 	echo "$OLD" | git apply && make_configure
-	S --yes
-	check "old patch: replaced by current" reverse_ok
+	: > "$FAKELOG"; S --module-only
+	check "module-only, outdated patch: refuses" 'grep -q "without --module-only" "$T/out" && ! grep -q jam "$FAKELOG"'
 fi
+
+# Older versions of the patch in the tree: the one from 2026-11-06, and the
+# one the first install script shipped with (before threads).
+for rev in 06bf68a eec0ac2; do
+	OLD=$(git -C "$HERE" show $rev:patches/haiku/0001-kernel-foreign-ABI-personality-hooks.patch 2>/dev/null)
+	[ -n "$OLD" ] || continue
+	cd "$T/haiku" && git reset -q && git checkout -q -- . \
+		&& git clean -qfd -e generated.x86_64
+	echo "$OLD" | git apply && make_configure
+	S --yes
+	check "old patch ($rev): replaced by current" reverse_ok
+done
 
 : > "$FAKELOG"; S --module-only
 check "module-only: builds only renguin" 'grep -qx "jam -q -j[0-9]* renguin" "$FAKELOG"'

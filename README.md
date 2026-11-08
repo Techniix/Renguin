@@ -27,16 +27,17 @@ facilities. Native Haiku programs never touch any of this.
 
 ## Project status
 
-**Stage 4 code-complete for single-threaded programs; Stage 5 (dynamic
-linking) loader in place. Waiting on the first boot on Haiku.**
+**Stage 4 code-complete; Stage 5 (dynamic linking) loader in place; threads
+and futexes (stage 6) implemented. Waiting on the first boot on Haiku.**
 
 | Done | Waiting for first boot | Next |
 | --- | --- | --- |
+| Threads: `clone(CLONE_THREAD)`, `clone3`, `futex` (wait/wake, bitsets, requeue, wake-op), robust lists, `set_tid_address` | glibc `pthread` programs: mutexes, condition variables, semaphores, barriers | |
 | Process creation: `fork`/`vfork`/process-style `clone`, `execve` (with `#!` scripts), `wait4` | Alpine's busybox shell running commands | |
-| Source-level research vs. FreeBSD + Haiku ([report](docs/research-report.md)) | Booting a patched Haiku and running the 12 tests ([guide](docs/TESTING.md)) | Threads (`CLONE_THREAD`), futexes |
+| Source-level research vs. FreeBSD + Haiku ([report](docs/research-report.md)) | Booting a patched Haiku and running the 14 tests ([guide](docs/TESTING.md)) | |
 | Kernel ABI-personality hooks (patch, applies to current `master`) | Real static glibc programs (`printf`, `malloc`, stdio) | Linux signal frames |
 | Linux ELF loader: static, static-PIE and dynamic (`ld-linux`/`ld-musl`), automatic Linux detection | Alpine's dynamically linked busybox from a Linux root | `poll`/`epoll`, sockets, `/proc` |
-| ~90 syscalls: memory, TLS, files and directories, descriptors, pipes, terminal `ioctl`s, ids, clocks, limits, `kill`/`tgkill` | | |
+| ~100 syscalls: memory, TLS, files and directories, descriptors, pipes, terminal `ioctl`s, ids, clocks, limits, `kill`/`tgkill` | | |
 | `/compat/linux`-style Linux root with FreeBSD-style path lookup | | |
 | Checked user-memory access; `load_image()` integration; `umask` | | |
 
@@ -109,6 +110,8 @@ haiku/src/add-ons/kernel/personalities/renguin/
   file.cpp tty.cpp             files, directories, descriptors, terminal ioctls
   mem.cpp                      brk, mmap and friends
   misc.cpp process.cpp         time, TLS, ids, signals, limits
+  exec.cpp                     fork, vfork, execve, wait4
+  threads.cpp futex.cpp        threads (clone/clone3), futexes, robust lists
   path.cpp                     the Linux root ("/compat/linux") lookup
   usermem.cpp                  checked user-memory access, scratch space
   abi/                       Linux constants/tables generated from FreeBSD (BSD-2)
@@ -117,6 +120,7 @@ tools/
   test-install-script.sh     Tests that script on Linux with fake Haiku tools
   check-module.sh            Compiles everything against a Haiku checkout
   check-syscall-numbers.py   Checks syscall numbers against FreeBSD's table
+  futex-host-test/           Runs futex.cpp on Linux under the sanitizers
   renguin-brand/             Marks a static ELF as Linux (EI_OSABI = 3)
   gen-abi.py                 Regenerates the ABI headers from a FreeBSD checkout
 tests/linux/poc/             Linux test programs (raw-syscall and glibc) +
@@ -164,7 +168,7 @@ section 13):
    process creation done; signal delivery next
 5. 🟨 Dynamic linking: interpreter loading and the Linux root done; needs
    testing with Alpine (musl) and Debian (glibc) userlands
-6. ⬜ Threads, futexes, epoll, `/proc`
+6. 🟨 Threads and futexes done; epoll, `/proc` next
 7. ⬜ Shells and command-line applications
 8. ⬜ GUI: GTK, Qt, SDL, D-Bus. Plan: Linux apps speak Wayland over a Unix
    socket to a native Haiku Wayland server that turns it into Haiku windows,

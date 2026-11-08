@@ -583,6 +583,48 @@ from source.
     `THREAD_FLAGS_SYSCALL_RESTARTED` after every call (`interrupts.S`);
     restartable calls such as `_user_wait_for_child()` read it. The foreign
     path now clears it too.
+16. **Modules can't open up user memory themselves.** On CPUs with SMAP,
+    `arch_cpu_enable_user_access()` is a `stac` instruction that the kernel
+    patches in at boot (`arch_altcodepatch.cpp`), and only in the kernel
+    image: in a module it stays a 3-byte NOP, so a direct user access faults.
+    Module code must go through kernel functions (`user_memcpy()` and
+    friends). Haiku has no exported atomic operation on user memory on x86
+    (the `_user_atomic_*` calls exist only on ARM; `user_mutex.cpp` keeps its
+    own static helpers), so the patch adds one:
+    `foreign_personality_user_atomic_test_and_set()`, used for robust futexes
+    and `FUTEX_WAKE_OP`. **\[V\]**
+17. **Creating a Linux thread needs no new kernel interface.** Section 8
+    guessed that `ThreadCreationAttributes` would need a "caller-provided
+    stack" field. It doesn't: `thread_create_thread()` skips
+    `create_thread_user_stack()` when the passed-in `Thread` already has a
+    non-zero `user_stack_base`, and a `forkArgs` frame (as `fork_team()`
+    uses) starts the thread at the instruction after `clone()` with the new
+    stack pointer. The thread's FS/GS base, `THREAD_FLAGS_FOREIGN_ABI` and
+    per-thread data are set on the `Thread` before it is created suspended;
+    the TIDs are written before `resume_thread()`. **\[V\]**
+18. **Only the main thread may `exec`.** `exec_team()` returns
+    `B_NOT_ALLOWED` for any other thread, and Haiku ends a team when its main
+    thread exits. Linux allows both (the exec'ing thread takes over the
+    process; a main thread can `pthread_exit()` and leave the others
+    running). Neither is common; both are documented limits. **\[V\]**
+19. **Private and shared futexes never match on Linux.** Linux keys a shared
+    futex on private memory with an extra flag (`FUT_OFF_MMSHARED`), so a
+    `FUTEX_WAIT_PRIVATE` is not woken by a plain `FUTEX_WAKE` on the same
+    word. Renguin keys both by (team, address), which wakes in more cases,
+    never fewer. A test that mixed the two hung on real Linux about once in
+    30 runs; it now uses matching flags. **\[V\]**
+20. **The FPU state of new threads and fork children.** The foreign syscall
+    entry saves the user FPU state into the calling thread's
+    `user_fpu_state` and points the frame's `fpu` field at it; a copied
+    frame would carry that pointer into the new thread, where a signal
+    handled before the first return to userland would read another thread's
+    buffer. Renguin gives a new thread a copy of the caller's FPU state and
+    points the frame at it; `x86_64_thread_entry` loads it, and the way to
+    userland clears only the vector registers, so the thread inherits MXCSR
+    and the x87 control word as on Linux. For `fork()` the frame's pointer is
+    cleared during the call; the child starts with Haiku's initial FPU
+    state, as a native Haiku `fork()` child does (Linux would copy the
+    parent's). Found by an independent review pass. **\[V\]**
 
 ## Sources
 

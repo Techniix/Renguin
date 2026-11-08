@@ -121,3 +121,21 @@ renguin_scratch_put(renguin_scratch* scratch, const void* data, size_t size)
 		return 0;
 	return address;
 }
+
+
+/*!	Compare-and-swap on a 32-bit word of the Linux program's memory, for
+	futexes. Done by the kernel (see foreign_personality.cpp): a module cannot
+	open up user memory itself.
+*/
+status_t
+renguin_user_atomic_cmpxchg(uint64 address, uint32 expected, uint32 newValue,
+	uint32* _oldValue)
+{
+	int32 oldValue;
+	status_t status = foreign_personality_user_atomic_test_and_set(
+		(int32*)(addr_t)address, (int32)newValue, (int32)expected, &oldValue);
+	if (status != B_OK)
+		return status;
+	*_oldValue = (uint32)oldValue;
+	return B_OK;
+}

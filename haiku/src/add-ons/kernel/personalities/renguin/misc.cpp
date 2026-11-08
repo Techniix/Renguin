@@ -115,20 +115,6 @@ renguin_sys_prctl(uint64 option, uint64 arg2)
 }
 
 
-//! set_tid_address: records where the kernel should clear the thread id and
-//! wake a futex on thread exit (used by pthread_join). Returns the caller's
-//! thread id. The clear-on-exit action is wired up when threads land (futex
-//! stage); for now the address is just stored.
-int64
-renguin_sys_set_tid_address(uint64 tidptr)
-{
-	renguin_team* data = renguin_current_team();
-	if (data != NULL)
-		data->clear_child_tid = (addr_t)tidptr;
-	return thread_get_current_thread()->id;
-}
-
-
 int64
 renguin_sys_uname(uint64 buffer)
 {

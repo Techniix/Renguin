@@ -31,6 +31,7 @@
 #include <kernel.h>
 #include <team.h>
 #include <thread.h>
+#include <util/AutoLock.h>
 #include <vm/vm.h>
 
 #include <syscalls.h>
@@ -75,6 +76,10 @@ renguin_sys_brk(uint64 addr)
 	// errno. Unlike the pages behind it, the break itself is not page
 	// aligned: glibc's static TLS setup asks for brk + 0xd00 and expects
 	// exactly that back.
+	// Threads share the break (glibc's malloc serializes its own calls, but
+	// nothing else has to).
+	MutexLocker locker(data->lock);
+
 	if (addr == 0 || addr < data->brk_start)
 		return data->brk_current;
 
@@ -87,10 +92,19 @@ renguin_sys_brk(uint64 addr)
 	// After fork() the child's heap area has a new ID; find it by address.
 	if (data->brk_area == RENGUIN_BRK_AREA_LOOKUP) {
 		data->brk_area = _user_area_for((void*)data->brk_start);
-		if (data->brk_area < 0) {
+		area_info info;
+		if (data->brk_area < 0
+			|| get_area_info(data->brk_area, &info) != B_OK
+			|| (addr_t)info.address != data->brk_start) {
 			data->brk_area = -1;
 			data->brk_mapped_end = data->brk_start;
 			data->brk_current = data->brk_start;
+		} else {
+			// Another thread of the parent may have moved the break while
+			// fork() was copying the areas: trust the area we got.
+			data->brk_mapped_end = data->brk_start + info.size;
+			if (data->brk_current > data->brk_mapped_end)
+				data->brk_current = data->brk_mapped_end;
 		}
 	}
 

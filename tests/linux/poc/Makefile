@@ -1,13 +1,13 @@
 # Builds the Renguin test programs as static Linux x86-64 executables.
 # Run this on Linux (or with a Linux cross toolchain).
 #
-# The raw-syscall programs need no libc. "libc" and "libc-pie" need a static
+# The raw-syscall programs need no libc. "libc", "libc-pie" and "pthread" need a static
 # C library: glibc's libc.a (Debian/Ubuntu: libc6-dev) or musl (CC=musl-gcc).
 CC ?= gcc
 RAWFLAGS = -O2 -ffreestanding -fno-stack-protector -fno-pie -nostdlib \
 	-static -no-pie -Wl,--build-id=none
-RAW = hello ebadf enosys exit xmm args mem fileio ids proc
-LIBC = libc libc-pie
+RAW = hello ebadf enosys exit xmm args mem fileio ids proc threads
+LIBC = libc libc-pie pthread
 PROGRAMS = $(RAW) $(LIBC)
 
 all: $(PROGRAMS) branded
@@ -30,11 +30,14 @@ branded: $(RAW) renguin-brand
 args mem: %: %.c
 	$(CC) $(RAWFLAGS) -o $@ $<
 
-fileio ids proc: %: %.c sys.h
+fileio ids proc threads: %: %.c sys.h
 	$(CC) $(RAWFLAGS) -o $@ $<
 
 libc: libc.c
 	$(CC) -O2 -static -o $@ $<
+
+pthread: pthread.c
+	$(CC) -O2 -static -pthread -o $@ $<
 
 # Static PIE: an ET_DYN executable with no interpreter, loaded at a random
 # base. Tests Renguin's ET_DYN path without needing a Linux userland.

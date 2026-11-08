@@ -15,8 +15,8 @@
  * Linux personality (renguin_team_forked() below) and keeps Haiku from
  * touching the child's thread pointer and signal deferral.
  *
- * Threads (CLONE_THREAD and friends) are not here yet: they come with the
- * futex stage (research report section 8).
+ * Threads (CLONE_THREAD and friends) are created in threads.cpp; clone()
+ * hands thread-style requests over to it.
  *
  * execve: Haiku has no kernel-side exec that takes kernel buffers
  * (exec_team() is static in team.cpp), so the arguments are written, in
@@ -44,6 +44,7 @@
 #include <team.h>
 #include <thread.h>
 #include <user_runtime.h>
+#include <util/AutoLock.h>
 #include <vfs.h>
 #include <vm/vm.h>
 
@@ -82,7 +83,6 @@
 
 #define LX_ENOEXEC		8
 #define LX_ECHILD		10
-#define LX_E2BIG		7
 
 static const int kMaxInterpreterDepth = 4;		// as Linux (binfmt_script)
 static const size_t kShebangMax = 256;			// BINPRM_BUF_SIZE
@@ -91,7 +91,7 @@ static const uint32 kMaxArgs = 128 * 1024;
 
 /*!	What the parent asked clone() for, handed to renguin_team_forked(),
 	which runs in the parent's thread during _user_fork(). Passed through the
-	calling thread's personality_data for the duration of the call.
+	calling thread's renguin_thread for the duration of the call.
 */
 struct renguin_fork_request {
 	uint64	flags;
@@ -116,23 +116,34 @@ renguin_team_forked(Team* parent, Team* child)
 	renguin_team* data = (renguin_team*)malloc(sizeof(renguin_team));
 	if (data == NULL)
 		return B_NO_MEMORY;
-	memcpy(data, parentData, sizeof(*data));
+	{
+		// Another thread may be moving the break.
+		MutexLocker locker(parentData->lock);
+		memcpy(data, parentData, sizeof(*data));
+	}
 
 	// Area and image IDs differ in the child. The heap area is at the same
 	// address; renguin_sys_brk() looks it up when it first needs it.
 	data->brk_area = data->brk_mapped_end > data->brk_start
 		? RENGUIN_BRK_AREA_LOOKUP : -1;
 	data->app_image = -1;
-	data->clear_child_tid = 0;
-	data->set_child_tid = 0;
+	data->fork_clear_child_tid = 0;
+	data->fork_set_child_tid = 0;
 
-	renguin_fork_request* request = (renguin_fork_request*)
+	// Only the calling thread is copied, as on Linux; the child starts with
+	// an empty thread list, and its main thread gets its data when it first
+	// runs (renguin_thread_entering_userspace()).
+	renguin_team_threads_init(data);
+
+	renguin_thread* threadData = (renguin_thread*)
 		thread_get_current_thread()->personality_data;
+	renguin_fork_request* request
+		= threadData != NULL ? threadData->fork_request : NULL;
 	if (request != NULL) {
 		if ((request->flags & LX_CLONE_CHILD_SETTID) != 0)
-			data->set_child_tid = request->child_tid;
+			data->fork_set_child_tid = request->child_tid;
 		if ((request->flags & LX_CLONE_CHILD_CLEARTID) != 0)
-			data->clear_child_tid = request->child_tid;
+			data->fork_clear_child_tid = request->child_tid;
 	}
 
 	data->fork_gs_base = thread_get_current_thread()->arch_info.user_gs_base;
@@ -142,34 +153,13 @@ renguin_team_forked(Team* parent, Team* child)
 }
 
 
-/*!	Kernel hook: a new thread of a Linux team is about to enter userland for
-	the first time. For a fork()ed child that is where CLONE_CHILD_SETTID is
-	honored: glibc passes &THREAD_SELF->tid and relies on it (raise(),
-	pthread_self()->tid).
-*/
-void
-renguin_thread_entering_userspace(Thread* thread, bool forked)
-{
-	renguin_team* data = (renguin_team*)thread->team->personality_data;
-	if (data == NULL || !forked)
-		return;
-
-	// The FS base was copied by fork_team(); the GS base is ours to copy.
-	// It is loaded on the way to userland (x86_set_tls_context()).
-	thread->arch_info.user_gs_base = data->fork_gs_base;
-
-	if (data->set_child_tid != 0) {
-		int32 tid = thread->id;
-		renguin_copy_out(data->set_child_tid, &tid, sizeof(tid));
-		data->set_child_tid = 0;
-	}
-}
-
-
 int64
 renguin_sys_clone(uint64 flags, uint64 newStack, uint64 parentTid,
 	uint64 childTid, uint64 tls)
 {
+	if (renguin_is_thread_clone(flags))
+		return renguin_clone_thread(flags, newStack, parentTid, childTid, tls);
+
 	(void)tls;
 	uint64 cloneFlags = flags & ~(uint64)LX_CSIGNAL;
 
@@ -187,14 +177,13 @@ renguin_sys_clone(uint64 flags, uint64 newStack, uint64 parentTid,
 		supported |= LX_CLONE_VM;
 	if ((cloneFlags & ~supported) != 0) {
 		dprintf("renguin: team %" B_PRId32 ": clone flags %#" B_PRIx64
-			" not supported yet (threads come with the futex stage)\n",
-			thread_get_current_thread()->team->id, cloneFlags);
+			" not supported\n", thread_get_current_thread()->team->id,
+			cloneFlags);
 		return -LX_ENOSYS;
 	}
 	if (newStack != 0 && !IS_USER_ADDRESS((addr_t)newStack))
 		return -LX_EINVAL;
 
-	Thread* thread = thread_get_current_thread();
 	iframe* frame = x86_get_user_iframe();
 	if (frame == NULL)
 		return -LX_EINVAL;
@@ -203,16 +192,30 @@ renguin_sys_clone(uint64 flags, uint64 newStack, uint64 parentTid,
 	// (arch_store_fork_frame()). Give it the new stack, if any, and tell the
 	// fork hook what was asked for.
 	renguin_fork_request request = { cloneFlags, childTid };
-	void* savedPersonalityData = thread->personality_data;
-	thread->personality_data = &request;
+	renguin_thread* threadData = NULL;
+	if ((cloneFlags & (LX_CLONE_CHILD_SETTID | LX_CLONE_CHILD_CLEARTID)) != 0) {
+		threadData = renguin_current_thread_data(true);
+		if (threadData == NULL)
+			return -LX_ENOMEM;
+		threadData->fork_request = &request;
+	}
 	uint64 savedStack = frame->user_sp;
 	if (newStack != 0)
 		frame->user_sp = newStack;
 
+	// The foreign syscall entry points the frame at this thread's FPU save
+	// area; the child must not inherit that pointer (a signal handled before
+	// it first reaches userland would read another team's thread). Without
+	// one, Haiku uses the initial FPU state, as for a native fork().
+	void* savedFPU = frame->fpu;
+	frame->fpu = NULL;
+
 	thread_id child = _user_fork();
 
+	frame->fpu = savedFPU;
 	frame->user_sp = savedStack;
-	thread->personality_data = savedPersonalityData;
+	if (threadData != NULL)
+		threadData->fork_request = NULL;
 
 	if (child < 0)
 		return renguin_encode(child);

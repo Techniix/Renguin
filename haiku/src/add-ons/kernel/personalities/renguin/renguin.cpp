@@ -26,9 +26,15 @@ std_ops(int32 op, ...)
 {
 	switch (op) {
 		case B_MODULE_INIT:
+		{
+			status_t status = renguin_futex_init();
+			if (status != B_OK)
+				return status;
 			dprintf("renguin: Linux x86-64 personality loaded\n");
 			return B_OK;
+		}
 		case B_MODULE_UNINIT:
+			renguin_futex_uninit();
 			return B_OK;
 		default:
 			return B_ERROR;

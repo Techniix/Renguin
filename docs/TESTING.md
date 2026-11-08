@@ -19,12 +19,20 @@ git clone https://review.haiku-os.org/haiku.git haiku     # skip if you have it
 ~/renguin-build/renguin/tools/haiku-test-install.sh
 ```
 
-Then reboot and run the tests (section 5). Useful options:
+Then reboot and run the tests (section 5).
+
+**Updating later:** run the same command again. It pulls the latest Renguin,
+refreshes the kernel patch if it changed, rebuilds only what changed, and
+reinstalls. The threads update (2026-11-07) changed the kernel patch, so the
+first run after it rebuilds and reinstalls the packages too; reboot
+afterwards.
+
+Useful options:
 
 | Option | Use |
 | --- | --- |
 | `--haiku DIR` | your Haiku checkout, if it isn't `~/renguin-build/haiku` |
-| `--module-only` | after a module-only change: rebuild and install just the module, no packages |
+| `--module-only` | after a module-only change: rebuild and install just the module, no packages. Refuses (and says so) when the kernel patch has changed since the tree was last patched, because a newer module would not load on the older kernel |
 | `--yes` | don't ask before installing packages |
 | `--dry-run` | show what it would do |
 | `--revert` | remove the module and go back to the repository's system packages |
@@ -190,7 +198,7 @@ library (`libc6-dev` on Debian/Ubuntu):
 ```sh
 cd /path/to/renguin/tests/linux/poc
 make                 # builds and brands everything
-./run-tests.sh .     # on Linux: 12 passed, 0 failed
+./run-tests.sh .     # on Linux: 14 passed, 0 failed
 ```
 
 | Program | What it exercises | Needs |
@@ -207,6 +215,8 @@ make                 # builds and brands everything
 | `proc` | `fork`, glibc-style `clone`, `vfork`, `execve` (also of a `#!` script), `wait4` statuses, exec errors, a child killed by `SIGTERM` | brand |
 | `libc` | **real static glibc**: printf, malloc, stdio files, exit status | nothing (glibc marks it Linux) |
 | `libc-pie` | the same as a **static PIE** (ET_DYN, random load address) | nothing |
+| `threads` | raw threads: `clone(CLONE_THREAD)` with `SETTLS`/`PARENT_SETTID`/`CHILD_CLEARTID`, `clone3`, `futex` wait/wake/bitset/timeouts/`CMP_REQUEUE`/`WAKE_OP`, robust lists, `set_tid_address`, inherited FPU rounding mode, `sched_getaffinity`, `getcpu` | brand |
+| `pthread` | **glibc threads**: create/join, thread-local variables, mutexes, condition variables (also timed), `pthread_once`, semaphores, barriers, detached threads, robust mutexes | nothing |
 
 "brand" means the program has no Linux marker of its own, so `make` stamps
 `EI_OSABI = Linux` into it with `tools/renguin-brand`, like FreeBSD's
@@ -238,8 +248,10 @@ Open Terminal:
 ```sh
 cd ~/Desktop/renguin-tests
 ./hello ; echo $?            # expect: hello   then   42
-./run-tests.sh .             # expect: 12 passed, 0 failed
+./run-tests.sh .             # expect: 14 passed, 0 failed
 ./libc hi                    # expect: hello from libc, argc=2 hi  (exit 3)
+./threads                    # expect: ok
+./pthread                    # expect: eight result lines, then ok
 grep -i "renguin\|personalit" /var/log/syslog
 ```
 
@@ -247,7 +259,7 @@ In the syslog you should see the personality load
 (`foreign personality: loaded personalities/renguin/v1 (linux)` and
 `renguin: Linux x86-64 personality loaded`). For any missing syscall you
 see one line per program, such as
-`renguin: team 1234: unimplemented Linux syscall 56 (clone)`.
+`renguin: team 1234: unimplemented Linux syscall 7 (poll)`.
 
 Also check that native Haiku still behaves: open a few apps, run `ls`,
 `pkgman search x`, build something small. Native programs never take Renguin's
@@ -294,9 +306,12 @@ $L/bin/busybox sh -c 'echo hi from ash; ls /etc | wc -l; uname -m'
 $L/bin/busybox env | head -3
 ```
 
-Expected limits right now: no threads (`clone` with `CLONE_THREAD`), and
-signal handlers are accepted but never run, so an interactive shell's
-Ctrl-C handling and job control will misbehave.
+Expected limits right now: signal handlers are accepted but never run, so
+an interactive shell's Ctrl-C handling and job control will misbehave.
+Threads work, with these differences from Linux: only the main thread can
+`execve` (Haiku's rule; others get `EPERM`), a main thread that calls
+`pthread_exit()` ends the whole process, and futexes are private to a
+process (two processes sharing memory can't wait on each other's futexes).
 `ls /` shows the Linux root's `/`, as on FreeBSD; Haiku paths that don't exist
 in the Linux root (such as `/boot/home`) still resolve to Haiku's own.
 `/dev` always comes from Haiku.
@@ -337,6 +352,8 @@ to "not an executable". That is a handy way to boot past a broken module.
   log.
 - If you tried Alpine: which busybox commands worked and which did not, with
   their syslog lines.
+- If `threads` or `pthread` fails or times out: its output (it names the
+  first check that failed) and the syslog lines from that run.
 
 ---
 
@@ -349,6 +366,8 @@ to "not an executable". That is a handy way to boot past a broken module.
 | `... needs the Linux interpreter ..., which is missing` in syslog | Dynamic program without a Linux root in place (section 6). |
 | `git apply` fails | Haiku moved on. The hunks are small; apply them by hand and tell us which one moved. |
 | `check-module.sh` fails | A Haiku API the module uses changed. Send the output. |
+| Linux programs stopped working after an update; syslog mentions an unresolved symbol in `renguin` | The module is newer than the installed kernel (the kernel patch changed). Run the install script without `--module-only`, then reboot. |
+| `threads` or `pthread` reported as timed out | A thread never woke up. Send its output and the syslog; `run-tests.sh` stops any test after 60 seconds. |
 
 ## What was verified, and how
 
@@ -357,10 +376,18 @@ to "not an executable". That is a handy way to boot past a broken module.
   against Haiku `master` headers in kernel mode (`-Wall -Wextra`, no
   warnings). It also generates `asm_offsets.h` the way Haiku's build does and
   assembles the patched `interrupts.S`.
-- `tools/check-syscall-numbers.py` checks all 90 dispatched syscall numbers
+- `tools/check-syscall-numbers.py` checks all 100 dispatched syscall numbers
   against FreeBSD's `syscalls.master`.
-- All 12 test programs are built and pass on real Linux, establishing the
-  expected results; `strace` confirms every syscall they make is
-  implemented.
+- All 14 test programs are built and pass on real Linux, establishing the
+  expected results (the thread tests 300 and 100 runs in a row);
+  `strace` confirms every syscall they make is implemented.
+- `tools/futex-host-test/run.sh` runs the futex implementation itself
+  (`futex.cpp`) as a Linux program against stand-ins for the Haiku kernel
+  APIs and races it from many threads, plain and under ThreadSanitizer and
+  AddressSanitizer: wakeups, bitsets, requeues (including a requeued waiter
+  timing out), `WAKE_OP`, timeouts against wakeups.
+- `tools/test-install-script.sh` runs the install script against a real
+  Haiku checkout with fake Haiku tools (16 checks, including upgrading from
+  each earlier patch).
 - **Not yet verified:** a full jam build with Haiku's cross-compiler, linking
   the module against `kernel.so`, and running on Haiku. That is this guide.

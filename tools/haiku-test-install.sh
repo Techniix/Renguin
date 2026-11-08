@@ -191,6 +191,11 @@ Your checkout is at $(git -C "$HAIKU_DIR" rev-parse --short HEAD). Send the log.
 		fi
 		run git -C "$HAIKU_DIR" apply "$PATCH" || die "git apply failed"
 	fi
+elif ! git -C "$HAIKU_DIR" apply --reverse --check "$PATCH" 2>/dev/null; then
+	# A module built against a newer patch than the installed kernel would
+	# not load (it needs kernel functions the old kernel lacks).
+	die "The kernel patch has changed since the Haiku tree was last patched,
+so the module needs a new kernel too. Run the script without --module-only."
 fi
 
 say "Copying the Renguin module source into the Haiku tree"

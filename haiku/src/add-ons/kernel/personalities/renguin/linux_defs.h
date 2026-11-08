@@ -24,6 +24,7 @@
 #define LX_ESRCH		3
 #define LX_EINTR		4
 #define LX_EIO			5
+#define LX_E2BIG		7
 #define LX_EBADF		9
 #define LX_EAGAIN		11
 #define LX_ENOMEM		12
@@ -38,6 +39,7 @@
 #define LX_ENOSYS		38
 #define LX_ELOOP		40
 #define LX_EOPNOTSUPP	95
+#define LX_ETIMEDOUT	110
 
 // open()/openat() flags (Linux x86-64).
 #define LX_O_RDONLY		00000000

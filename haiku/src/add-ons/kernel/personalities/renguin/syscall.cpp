@@ -116,6 +116,9 @@ enum {
 	LINUX_gettid			= 186,
 	LINUX_tkill				= 200,
 	LINUX_time				= 201,
+	LINUX_futex				= 202,
+	LINUX_sched_setaffinity	= 203,
+	LINUX_sched_getaffinity	= 204,
 	LINUX_getdents64		= 217,
 	LINUX_set_tid_address	= 218,
 	LINUX_clock_gettime		= 228,
@@ -135,10 +138,12 @@ enum {
 	LINUX_dup3				= 292,
 	LINUX_pipe2				= 293,
 	LINUX_prlimit64			= 302,
+	LINUX_getcpu			= 309,
 	LINUX_renameat2			= 316,
 	LINUX_getrandom			= 318,
 	LINUX_statx				= 332,
 	LINUX_rseq				= 334,
+	LINUX_clone3			= 435,
 	LINUX_faccessat2		= 439,
 };
 
@@ -477,10 +482,13 @@ renguin_syscall(struct iframe* frame)
 			break;
 
 		// --- Process exit (handled inline) ---
+		case LINUX_clone3:
+			result = renguin_sys_clone3(a1, a2);
+			break;
 		case LINUX_exit:
-			// Single-threaded for now: ending the main thread ends the team
-			// with this status, as exit() of the last thread does on Linux.
-			_user_exit_thread((status_t)(a1 & 0xff));
+			// Ends the calling thread (threads.cpp). Ending the main thread
+			// ends the team with this status.
+			renguin_thread_exit((status_t)(a1 & 0xff));
 			frame->ax = 0;
 			return;
 		case LINUX_exit_group:
@@ -488,15 +496,26 @@ renguin_syscall(struct iframe* frame)
 			frame->ax = 0;
 			return;
 
-		// --- Tolerated until threads land ---
+		// --- Threads and futexes (threads.cpp, futex.cpp) ---
+		case LINUX_futex:
+			result = renguin_sys_futex(a1, a2, a3, a4, a5, a6);
+			break;
 		case LINUX_set_robust_list:
-			// glibc registers its robust mutex list at startup. Accepted; the
-			// exit-time walk comes with the futex stage.
-			result = a2 == 24 ? 0 : -LX_EINVAL;
+			result = renguin_sys_set_robust_list(a1, a2);
 			break;
 		case LINUX_get_robust_list:
-			result = -LX_ENOSYS;
+			result = renguin_sys_get_robust_list((int64)(int32)a1, a2, a3);
 			break;
+		case LINUX_sched_getaffinity:
+			result = renguin_sys_sched_getaffinity((int64)(int32)a1, a2, a3);
+			break;
+		case LINUX_sched_setaffinity:
+			result = renguin_sys_sched_setaffinity((int64)(int32)a1, a2, a3);
+			break;
+		case LINUX_getcpu:
+			result = renguin_sys_getcpu(a1, a2, a3);
+			break;
+
 		// No restartable-sequence support; glibc/musl fall back when told so.
 		case LINUX_rseq:
 			result = -LX_ENOSYS;

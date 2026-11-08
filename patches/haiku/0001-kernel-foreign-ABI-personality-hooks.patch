@@ -1,9 +1,9 @@
 diff --git a/headers/private/kernel/foreign_personality.h b/headers/private/kernel/foreign_personality.h
 new file mode 100644
-index 0000000..24528db
+index 0000000..8567677
 --- /dev/null
 +++ b/headers/private/kernel/foreign_personality.h
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,143 @@
 +/*
 + * Copyright 2026, Renguin contributors.
 + * Distributed under the terms of the MIT License.
@@ -133,6 +133,13 @@ index 0000000..24528db
 +
 +void		foreign_personality_syscall(struct iframe* frame);
 +	// called from the architecture's system call entry
++
++status_t	foreign_personality_user_atomic_test_and_set(int32* value,
++				int32 newValue, int32 testAgainst, int32* _oldValue);
++	// For personalities: compare-and-swap on a 32-bit word of the current
++	// team's user memory (futexes). B_BAD_ADDRESS for kernel, misaligned or
++	// unmapped addresses. Modules cannot do this themselves, see
++	// foreign_personality.cpp.
 +
 +#ifdef __cplusplus
 +}
@@ -298,10 +305,10 @@ index ba531e0..f605769 100644
  	X86PagingStructures* activePagingStructures
 diff --git a/src/system/kernel/foreign_personality.cpp b/src/system/kernel/foreign_personality.cpp
 new file mode 100644
-index 0000000..e7fc561
+index 0000000..640d65e
 --- /dev/null
 +++ b/src/system/kernel/foreign_personality.cpp
-@@ -0,0 +1,282 @@
+@@ -0,0 +1,305 @@
 +/*
 + * Copyright 2026, Renguin contributors.
 + * Distributed under the terms of the MIT License.
@@ -320,6 +327,7 @@ index 0000000..e7fc561
 +
 +#include <AutoDeleter.h>
 +
++#include <arch/generic/user_memory.h>
 +#include <kernel.h>
 +#include <lock.h>
 +#include <syscalls.h>
@@ -583,6 +591,28 @@ index 0000000..e7fc561
 +	// which personalities may call, read it to pick up saved parameters.
 +	if ((thread->flags & THREAD_FLAGS_SYSCALL_RESTARTED) != 0)
 +		atomic_and(&thread->flags, ~THREAD_FLAGS_SYSCALL_RESTARTED);
++}
++
++
++status_t
++foreign_personality_user_atomic_test_and_set(int32* value, int32 newValue,
++	int32 testAgainst, int32* _oldValue)
++{
++	// Modules cannot access user memory directly: the instructions that open
++	// it up (stac/clac with SMAP) are patched in at boot in the kernel image
++	// only. user_access() handles faults as user_memcpy() does.
++	if (!IS_USER_ADDRESS(value) || ((addr_t)value & (sizeof(int32) - 1)) != 0)
++		return B_BAD_ADDRESS;
++
++	int32 oldValue = 0;
++	if (!user_access([=, &oldValue] {
++			oldValue = atomic_test_and_set(value, newValue, testAgainst);
++		})) {
++		return B_BAD_ADDRESS;
++	}
++
++	*_oldValue = oldValue;
++	return B_OK;
 +}
 diff --git a/src/system/kernel/team.cpp b/src/system/kernel/team.cpp
 index 91206d6..36402c0 100644

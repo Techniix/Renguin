@@ -9,6 +9,7 @@
 #include <SupportDefs.h>
 
 #include <foreign_personality.h>
+#include <lock.h>
 
 
 // Where the Linux userland lives (the "emul path", FreeBSD's /compat/linux).
@@ -121,8 +122,10 @@ struct renguin_team {
 	addr_t	brk_mapped_end;		// end of the pages backing the break
 	area_id	brk_area;			// anonymous area backing the heap, or -1;
 								// RENGUIN_BRK_AREA_LOOKUP after fork()
-	addr_t	clear_child_tid;	// set_tid_address(): zero + futex on exit
-	addr_t	set_child_tid;		// clone(CLONE_CHILD_SETTID) in a fork()ed
+	addr_t	fork_clear_child_tid;
+		// clone(CLONE_CHILD_CLEARTID) in a fork()ed child: handed to its main
+		// thread's renguin_thread when it first runs
+	addr_t	fork_set_child_tid;	// clone(CLONE_CHILD_SETTID) in a fork()ed
 								// child: written when it first runs
 	uint64	fork_gs_base;		// parent's GS base, for a fork()ed child
 								// (Haiku's fork copies only the FS base)
@@ -133,6 +136,30 @@ struct renguin_team {
 								// Renguin applies it for Linux programs
 	char	exe_path[B_PATH_NAME_LENGTH];
 		// host path of the executable (for /proc/self/exe)
+
+	mutex	lock;				// guards threads and the program break
+								// (brk_*)
+	struct renguin_thread* threads;
+		// per-thread data of this team's threads (threads.cpp); freed with
+		// the team, whichever way its threads ended
+};
+
+
+struct renguin_fork_request;
+
+// Per-thread data owned by the personality, hung off Thread::personality_data
+// and listed in renguin_team::threads. Created on demand; only the owning
+// thread changes it once that thread runs.
+struct renguin_thread {
+	struct renguin_thread* next;	// in renguin_team::threads
+	thread_id	id;
+	addr_t		clear_child_tid;	// set_tid_address()/CLONE_CHILD_CLEARTID:
+									// zeroed and futex-woken on thread exit
+	addr_t		robust_list;		// set_robust_list() head, or 0
+	struct renguin_fork_request* fork_request;
+		// what clone() asked of _user_fork(), for renguin_team_forked()
+	bool		starting;			// created by clone(CLONE_THREAD), has not
+									// entered userland yet
 };
 
 
@@ -163,7 +190,6 @@ bool		renguin_is_linux_team(Team* team);
 
 // exec.cpp
 status_t	renguin_team_forked(Team* parent, Team* child);
-void		renguin_thread_entering_userspace(Thread* thread, bool forked);
 int64		renguin_sys_clone(uint64 flags, uint64 newStack, uint64 parentTid,
 				uint64 childTid, uint64 tls);
 int64		renguin_sys_fork();
@@ -171,6 +197,35 @@ int64		renguin_sys_vfork();
 int64		renguin_sys_wait4(int64 pid, uint64 status, uint64 options,
 				uint64 rusage);
 int64		renguin_sys_execve(uint64 path, uint64 argv, uint64 envp);
+
+// threads.cpp
+status_t	renguin_team_threads_init(struct renguin_team* data);
+void		renguin_team_threads_free(struct renguin_team* data);
+void		renguin_thread_entering_userspace(Thread* thread, bool forked);
+struct renguin_thread* renguin_current_thread_data(bool create);
+	// the calling thread's data; with create, allocated if missing (NULL if
+	// out of memory)
+bool		renguin_is_thread_clone(uint64 flags);
+	// clone() flags asking for a thread (shared memory) rather than a process
+int64		renguin_clone_thread(uint64 flags, uint64 newStack,
+				uint64 parentTid, uint64 childTid, uint64 tls);
+void		renguin_thread_exit(status_t status);
+	// the calling thread ends on its way back to userland
+int64		renguin_sys_set_tid_address(uint64 tidptr);
+int64		renguin_sys_set_robust_list(uint64 head, uint64 length);
+int64		renguin_sys_get_robust_list(int64 tid, uint64 head, uint64 length);
+int64		renguin_sys_clone3(uint64 args, uint64 size);
+int64		renguin_sys_sched_getaffinity(int64 pid, uint64 size, uint64 mask);
+int64		renguin_sys_sched_setaffinity(int64 pid, uint64 size, uint64 mask);
+int64		renguin_sys_getcpu(uint64 cpu, uint64 node, uint64 cache);
+
+// futex.cpp
+status_t	renguin_futex_init();
+void		renguin_futex_uninit();
+int64		renguin_sys_futex(uint64 address, uint64 op, uint64 value,
+				uint64 timeout, uint64 address2, uint64 value3);
+int32		renguin_futex_wake(team_id team, addr_t address, int32 count);
+	// wakes up to count waiters on a futex word of the given team
 
 // syscall.cpp
 void		renguin_syscall(struct iframe* frame);
@@ -183,6 +238,10 @@ status_t	renguin_copy_in(void* to, uint64 userFrom, size_t size);
 status_t	renguin_copy_out(uint64 userTo, const void* from, size_t size);
 ssize_t		renguin_copy_string_in(char* to, uint64 userFrom, size_t size);
 	// returns the length, B_NAME_TOO_LONG, or B_BAD_ADDRESS
+status_t	renguin_user_atomic_cmpxchg(uint64 address, uint32 expected,
+				uint32 newValue, uint32* _oldValue);
+	// atomic compare-and-swap of an aligned user word; *_oldValue is what
+	// was there (the swap happened if it equals expected)
 
 // usermem.cpp: scratch space in the calling thread's user stack, below the
 // System V red zone, for passing data to Haiku's _user_* calls (which only
@@ -266,7 +325,6 @@ int64		renguin_sys_ioctl(int fd, uint64 cmd, uint64 arg);
 // misc.cpp
 int64		renguin_sys_uname(uint64 buffer);
 int64		renguin_sys_getrandom(uint64 buffer, uint64 length, uint64 flags);
-int64		renguin_sys_set_tid_address(uint64 tidptr);
 int64		renguin_sys_clock_gettime(uint64 clockId, uint64 timespec);
 int64		renguin_sys_clock_getres(uint64 clockId, uint64 timespec);
 int64		renguin_sys_gettimeofday(uint64 timeval, uint64 timezone);

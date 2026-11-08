@@ -432,7 +432,6 @@ renguin_sys_umask(uint64 mask)
 	renguin_team* data = renguin_current_team();
 	if (data == NULL)
 		return 022;
-	uint32 old = data->umask;
-	data->umask = (uint32)mask & 0777;
-	return old;
+	return (uint32)atomic_get_and_set((int32*)&data->umask,
+		(int32)(mask & 0777));
 }

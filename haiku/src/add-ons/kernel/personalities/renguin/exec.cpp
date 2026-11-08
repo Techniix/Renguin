@@ -518,6 +518,27 @@ resolve_exec_path(const char* linuxPath, char* hostPath, size_t size)
 		return B_NO_MEMORY;
 	MemoryDeleter translatedDeleter(translated);
 
+	// /proc/self/exe and the like: run what the link points to (busybox
+	// re-executes itself this way).
+	char procPath[RENGUIN_PROC_PATH_MAX];
+	char* procTarget = NULL;
+	if (renguin_proc_path(LX_AT_FDCWD, linuxPath, procPath,
+			sizeof(procPath))) {
+		procTarget = (char*)malloc(B_PATH_NAME_LENGTH);
+		if (procTarget == NULL)
+			return B_NO_MEMORY;
+		int64 length = renguin_proc_readlink(procPath, procTarget,
+			B_PATH_NAME_LENGTH - 1);
+		if (length < 0 || procTarget[0] != '/') {
+			free(procTarget);
+			return length == -LX_ENOENT || length >= 0
+				? B_ENTRY_NOT_FOUND : B_NOT_ALLOWED;
+		}
+		procTarget[length] = '\0';
+		linuxPath = procTarget;
+	}
+	MemoryDeleter procTargetDeleter(procTarget);
+
 	const char* path = linuxPath;
 	renguin_team* data = renguin_current_team();
 	if (linuxPath[0] == '/' && data != NULL && data->have_linux_root

@@ -38,6 +38,8 @@
 
 static const size_t kRedZoneSize = 128;
 static const size_t kMaxScratch = 64 * 1024;
+static const size_t kStackGuardSize = 4 * B_PAGE_SIZE;
+	// Haiku's USER_STACK_GUARD_SIZE (headers/private/system/thread_defs.h)
 
 
 static inline bool
@@ -93,6 +95,27 @@ renguin_scratch_init(renguin_scratch* scratch)
 {
 	iframe* frame = x86_get_user_iframe();
 	scratch->next = frame != NULL ? (addr_t)frame->user_sp - kRedZoneSize : 0;
+	scratch->limit = 0;
+}
+
+
+/*!	The lowest address scratch space may use: inside the memory area the
+	stack pointer is in, above the guard pages at its bottom (Haiku's stack
+	areas and glibc's mmap()ed thread stacks both keep their guard there).
+	Scratch space below the stack pointer must never run past the stack
+	into whatever is mapped below it: a small thread stack or an alternate
+	signal stack is only a few pages.
+*/
+static addr_t
+scratch_limit(addr_t stackPointer)
+{
+	area_id area = area_for((void*)stackPointer);
+	area_info info;
+	if (area < 0 || get_area_info(area, &info) != B_OK)
+		return (addr_t)-1;
+	addr_t base = (addr_t)info.address;
+	addr_t limit = base + kStackGuardSize;
+	return limit < base ? (addr_t)-1 : limit;
 }
 
 
@@ -104,6 +127,11 @@ renguin_scratch_alloc(renguin_scratch* scratch, size_t size)
 
 	addr_t address = (scratch->next - size) & ~(addr_t)15;
 	if (!is_user_range(address, size) || address > scratch->next)
+		return 0;
+
+	if (scratch->limit == 0)
+		scratch->limit = scratch_limit(scratch->next);
+	if (address < scratch->limit)
 		return 0;
 
 	scratch->next = address;

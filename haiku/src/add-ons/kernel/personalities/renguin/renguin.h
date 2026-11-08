@@ -18,6 +18,13 @@
 // rootfs, so the tree lives on the boot volume.
 #define RENGUIN_LINUX_ROOT	"/boot/system/non-packaged/compat/linux"
 
+// What Linux programs are told about the kernel (uname, /proc).
+// FreeBSD reports 5.15 by default (compat.linux.osrelease); glibc refuses
+// to start on kernels older than the one it was configured for.
+#define RENGUIN_LINUX_RELEASE	"6.1.0-renguin"
+#define RENGUIN_LINUX_VERSION	"#1 SMP Renguin on Haiku"
+#define RENGUIN_LINUX_HOSTNAME	"haiku"
+
 // Linux ELF constants (ELF64, x86-64).
 #define RENGUIN_EI_CLASS		4
 #define RENGUIN_EI_DATA			5
@@ -151,6 +158,20 @@ struct renguin_team {
 								// Renguin applies it for Linux programs
 	char	exe_path[B_PATH_NAME_LENGTH];
 		// host path of the executable (for /proc/self/exe)
+	addr_t	arg_start, arg_end;	// argument strings on the initial stack,
+	addr_t	env_start, env_end;	// then the environment (/proc/<pid>/cmdline
+								// and environ, as Linux's mm->arg_start...)
+
+	// Directory FDs standing for /proc directories (procfs.cpp). The FD is
+	// open on an empty placeholder directory; getdents64 on it lists the
+	// /proc directory instead.
+	struct {
+		int		fd;				// -1: unused
+		ino_t	node;			// the placeholder FD's node, to recognize it
+		dev_t	device;
+		uint32	position;		// getdents64 position (entry index)
+		char	path[48];		// "/proc", "/proc/123/fd", ...
+	} proc_dirs[16];
 
 	mutex	lock;				// guards threads, the program break (brk_*)
 								// and sigactions
@@ -264,6 +285,8 @@ enum {
 		// runs; a handler means EINTR (nanosleep, sigtimedwait)
 };
 void		renguin_set_restart(int policy, const bigtime_t* deadline);
+void		renguin_cancel_restart();
+	// a call returning partial progress after an interruption
 	// the current call was interrupted and may be restarted; a deadline is
 	// kept for the restarted call (renguin_restarted_deadline())
 bool		renguin_restarted_deadline(bigtime_t* _deadline);
@@ -271,6 +294,9 @@ bool		renguin_restarted_deadline(bigtime_t* _deadline);
 status_t	renguin_setup_signal_frame(Thread* thread, struct sigaction* action,
 				struct signal_frame_data* data);
 void		renguin_reset_fpu_state(Thread* thread);
+sigset_t	renguin_push_signal_mask(uint64 linuxMask);
+void		renguin_pop_signal_mask(sigset_t oldMask, bool interrupted);
+	// a temporary signal mask for the wait of ppoll/pselect6
 	// the initial FPU state, loaded on the way to userland
 int64		renguin_sys_rt_sigaction(uint64 signal, uint64 action,
 				uint64 oldAction, uint64 sigsetSize);
@@ -312,6 +338,7 @@ status_t	renguin_user_atomic_cmpxchg(uint64 address, uint32 expected,
 // accept user addresses). Valid until the syscall returns.
 struct renguin_scratch {
 	addr_t	next;
+	addr_t	limit;		// lowest usable address; 0: not looked up yet
 };
 void		renguin_scratch_init(struct renguin_scratch* scratch);
 uint64		renguin_scratch_alloc(struct renguin_scratch* scratch, size_t size);
@@ -320,6 +347,11 @@ uint64		renguin_scratch_put(struct renguin_scratch* scratch,
 	// returns 0 if the user stack is not writable
 
 // path.cpp: Linux root ("emul path") handling.
+#define RENGUIN_STATUS_IN_PROC	(B_GENERAL_ERROR_BASE + 0x5250)
+	// a path that leads into /proc (through the Linux root's own /proc, or a
+	// link into it such as /etc/mtab): the path returned is the Linux
+	// /proc path, for procfs.cpp. renguin_encode() makes it EACCES for the
+	// calls that don't take /proc paths.
 #define RENGUIN_PATH_FOLLOW_LEAF	0x1		// resolve a final symlink
 #define RENGUIN_PATH_MAY_CREATE		0x2		// final component may not exist
 status_t	renguin_resolve_in_root(const char* linuxPath, uint32 flags,
@@ -382,6 +414,107 @@ int64		renguin_sys_renameat(int olddirfd, uint64 oldpath, int newdirfd,
 				uint64 newpath);
 int64		renguin_sys_fsync(int fd);
 int64		renguin_sys_ftruncate(int fd, int64 length);
+
+int64		renguin_stat_at(int dirfd, uint64 path, uint64 flags,
+				struct stat* st);
+	// stat() for newfstatat and statx; 0 or a negative Linux errno
+
+// procfs.cpp: the Linux /proc. Paths are checked raw, before translation.
+#define RENGUIN_PROC_PATH_MAX	96
+void		renguin_procfs_init();
+void		renguin_proc_init_team(struct renguin_team* data);
+bool		renguin_proc_path(int dirfd, const char* rawPath, char* procPath,
+				size_t procPathSize);
+	// true if rawPath (relative to dirfd) names something under /proc;
+	// procPath is then the normalized absolute path
+int64		renguin_proc_stat(const char* procPath, bool followLeaf,
+				struct stat* st);
+int64		renguin_proc_readlink(const char* procPath, char* target,
+				size_t size);
+	// the target's length, or a negative Linux errno
+int64		renguin_proc_open(const char* procPath, uint64 linuxFlags);
+int64		renguin_proc_access(const char* procPath, int mode);
+bool		renguin_proc_getdents(int fd, uint64 buffer, uint64 count,
+				int64* _result);
+bool		renguin_proc_lseek(int fd, int64 offset, int whence,
+				int64* _result);
+	// false: fd is not a /proc directory
+void		renguin_proc_closed(int fd);
+bool		renguin_proc_fstat(int fd, struct stat* st);
+void		renguin_proc_dup(int oldfd, int newfd);
+	// keeps the /proc directory table in step with dup2/dup3/F_DUPFD
+bool		renguin_proc_is_dir_fd(int fd);
+bool		renguin_proc_dirfd_refused(int dirfd);
+	// (file.cpp) true if dirfd is a /proc directory: the *at() calls that
+	// create or change things refuse it with EACCES
+int32		renguin_proc_super_magic();
+int64		renguin_user_proc_path(int dirfd, uint64 userPath, char* procPath,
+				size_t procPathSize);
+	// 1 if the user path is a /proc path, 0 if not, or a negative errno
+
+// fsops.cpp
+int64		renguin_sys_statx(int dirfd, uint64 path, uint64 flags, uint64 mask,
+				uint64 buffer);
+int64		renguin_sys_statfs(uint64 path, uint64 buffer);
+int64		renguin_sys_fstatfs(int fd, uint64 buffer);
+int64		renguin_sys_fchmodat(int dirfd, uint64 path, uint64 mode,
+				uint64 flags);
+int64		renguin_sys_fchmod(int fd, uint64 mode);
+int64		renguin_sys_fchownat(int dirfd, uint64 path, uint64 owner,
+				uint64 group, uint64 flags);
+int64		renguin_sys_fchown(int fd, uint64 owner, uint64 group);
+int64		renguin_sys_utimensat(int dirfd, uint64 path, uint64 times,
+				uint64 flags);
+int64		renguin_sys_futimesat(int dirfd, uint64 path, uint64 times);
+int64		renguin_sys_utime(uint64 path, uint64 times);
+int64		renguin_sys_linkat(int oldDirFD, uint64 oldPath, int newDirFD,
+				uint64 newPath, uint64 flags);
+int64		renguin_sys_symlinkat(uint64 target, int dirfd, uint64 path);
+int64		renguin_sys_mknodat(int dirfd, uint64 path, uint64 mode,
+				uint64 device);
+int64		renguin_sys_truncate(uint64 path, int64 length);
+int64		renguin_sys_fadvise64(int fd, int64 offset, int64 length,
+				uint64 advice);
+int64		renguin_sys_readahead(int fd, int64 offset, uint64 count);
+int64		renguin_sys_fallocate(int fd, uint64 mode, int64 offset,
+				int64 length);
+int64		renguin_sys_sync();
+int64		renguin_sys_syncfs(int fd);
+int64		renguin_sys_flock(int fd, uint64 operation);
+int64		renguin_sys_sendfile(int outFD, int inFD, uint64 offset,
+				uint64 count);
+
+// sysinfo.cpp
+int64		renguin_sys_setresuid(uint64 ruid, uint64 euid, uint64 suid,
+				bool setAll);
+int64		renguin_sys_setresgid(uint64 rgid, uint64 egid, uint64 sgid,
+				bool setAll);
+int64		renguin_sys_setfsuid(uint64 uid);
+int64		renguin_sys_setfsgid(uint64 gid);
+int64		renguin_sys_getgroups(int64 count, uint64 list);
+int64		renguin_sys_setgroups(int64 count, uint64 list);
+int64		renguin_sys_sysinfo(uint64 buffer);
+int64		renguin_sys_times(uint64 buffer);
+int64		renguin_sys_getrusage(int64 who, uint64 buffer);
+int64		renguin_sys_getpriority(int64 which, int64 who);
+int64		renguin_sys_setpriority(int64 which, int64 who, int64 nice);
+int64		renguin_sys_sched_getscheduler(int64 pid);
+int64		renguin_sys_sched_setscheduler(int64 pid, uint64 policy,
+				uint64 param);
+int64		renguin_sys_sched_getparam(int64 pid, uint64 param);
+int64		renguin_sys_sched_setparam(int64 pid, uint64 param);
+int64		renguin_sys_sched_get_priority(uint64 policy, bool maximum);
+int64		renguin_sys_sched_rr_get_interval(int64 pid, uint64 interval);
+int64		renguin_sys_personality(uint64 persona);
+
+// poll.cpp
+int64		renguin_sys_poll(uint64 fds, uint64 count, int64 timeoutMillis);
+int64		renguin_sys_ppoll(uint64 fds, uint64 count, uint64 timeout,
+				uint64 mask, uint64 maskSize);
+int64		renguin_sys_select(int64 count, uint64 readSet, uint64 writeSet,
+				uint64 errorSet, uint64 timeout);
+int64		renguin_sys_pselect6(int64 count, uint64 readSet, uint64 writeSet,
+				uint64 errorSet, uint64 timeout, uint64 maskData);
 
 // tty.cpp
 int64		renguin_sys_ioctl(int fd, uint64 cmd, uint64 arg);

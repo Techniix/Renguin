@@ -1,7 +1,9 @@
 #!/bin/bash
-# Builds Renguin into your Haiku source tree and installs it on THIS Haiku
-# machine ("Option B" in docs/TESTING.md): the patched haiku and haiku_devel
-# packages, the Renguin kernel module, and the test programs.
+# Builds Renguin into your Haiku source tree and installs everything on THIS
+# Haiku machine in one go ("Option B" in docs/TESTING.md): the patched haiku
+# and haiku_devel packages, the Renguin kernel module, the test programs and
+# the ordered test series, an Alpine Linux userland (the Linux root), and a
+# "linux" command that opens a Linux shell.
 #
 # Run it on Haiku, from anywhere:
 #     ~/renguin-build/renguin/tools/haiku-test-install.sh
@@ -27,6 +29,12 @@ Usage: $0 [options]
   --module-only    only rebuild and install the Renguin module (no kernel
                    or package changes; for module-only fixes)
   --no-install     build only; install nothing
+  --no-alpine      don't install the Alpine Linux userland
+  --alpine-tarball FILE
+                   install Alpine from this alpine-minirootfs-*-x86_64.tar.gz
+                   instead of downloading it
+  --reinstall-alpine
+                   replace an Alpine userland that is already installed
   --revert         remove the Renguin module and return the system packages
                    to the repository versions (pkgman full-sync)
   --dry-run        print the commands instead of running them
@@ -47,6 +55,9 @@ MODULE_ONLY=0
 INSTALL=1
 REVERT=0
 DRY_RUN=0
+ALPINE=1
+ALPINE_TARBALL=""
+ALPINE_REINSTALL=0
 
 while [ $# -gt 0 ]; do
 	case "$1" in
@@ -59,6 +70,10 @@ while [ $# -gt 0 ]; do
 		--module-only) MODULE_ONLY=1 ;;
 		--no-install) INSTALL=0 ;;
 		--revert) REVERT=1 ;;
+		--no-alpine) ALPINE=0 ;;
+		--alpine-tarball) ALPINE_TARBALL=$2; shift ;;
+		--alpine-tarball=*) ALPINE_TARBALL=${1#*=} ;;
+		--reinstall-alpine) ALPINE_REINSTALL=1 ;;
 		--dry-run) DRY_RUN=1 ;;
 		-h|--help) usage; exit 0 ;;
 		*) echo "Unknown option: $1"; usage; exit 2 ;;
@@ -73,6 +88,12 @@ BUILD_DIR="$HAIKU_DIR/generated.x86_64"
 PACKAGES_DIR="$BUILD_DIR/objects/haiku/x86_64/packaging/packages"
 MODULE_DEST="${RENGUIN_MODULE_DEST:-/boot/system/non-packaged/add-ons/kernel/personalities}"
 TESTS_DEST="${RENGUIN_TESTS_DEST:-$HOME/Desktop/renguin-tests}"
+LINUX_ROOT="${RENGUIN_LINUX_ROOT_DEST:-/boot/system/non-packaged/compat/linux}"
+BIN_DEST="${RENGUIN_BIN_DEST:-$HOME/config/non-packaged/bin}"
+ALPINE_MIRROR="${RENGUIN_ALPINE_MIRROR:-https://dl-cdn.alpinelinux.org/alpine}"
+# Used if the list of current releases can't be read.
+ALPINE_FALLBACK_BRANCH=v3.23
+ALPINE_FALLBACK_FILE=alpine-minirootfs-3.23.4-x86_64.tar.gz
 LOG="$HOME/renguin-install.log"
 
 # --- Helpers -----------------------------------------------------------------
@@ -123,6 +144,9 @@ if [ "$(uname -m)" != "x86_64" ] && [ $DRY_RUN = 0 ]; then
 	die "Renguin needs Haiku x86_64; this is $(uname -m)."
 fi
 [ -f "$PATCH" ] || die "Can't find the patch in $RENGUIN_DIR. Run the script from the Renguin checkout."
+if [ -n "$ALPINE_TARBALL" ] && [ ! -f "$ALPINE_TARBALL" ]; then
+	die "No such file: $ALPINE_TARBALL"
+fi
 note "Renguin: $RENGUIN_DIR"
 note "Haiku:   $HAIKU_DIR"
 note "Log:     $LOG"
@@ -287,16 +311,156 @@ for f in "$TESTS_SRC"/*; do
 	case "$f" in *.txt) ;; *) run chmod +x "$TESTS_DEST/$(basename "$f")" ;; esac
 done
 
+run cp "$RENGUIN_DIR/tools/renguin-test-series.sh" "$TESTS_DEST/" \
+	&& run chmod +x "$TESTS_DEST/renguin-test-series.sh" \
+	|| die "Couldn't copy the test series script"
+
+# --- Linux userland ----------------------------------------------------------
+
+# Prints the file name of the current Alpine minirootfs for x86_64, from
+# the release list Alpine publishes next to it (latest-releases.yaml).
+alpine_latest_file() {
+	local list
+	list=$(download_stdout "$ALPINE_MIRROR/latest-stable/releases/x86_64/latest-releases.yaml") \
+		|| return 1
+	printf '%s\n' "$list" | awk '
+		/^-/ { flavor = ""; file = "" }
+		/^[ \t]*flavor:/ { flavor = $2 }
+		/^[ \t]*file:/ { file = $2 }
+		flavor == "alpine-minirootfs" && file != "" { print file; exit }'
+}
+
+download_stdout() {
+	if command -v curl >/dev/null 2>&1; then
+		curl -fsSL "$1"
+	else
+		wget -q -O - "$1"
+	fi
+}
+
+download() {
+	if command -v curl >/dev/null 2>&1; then
+		run curl -fL -o "$2" "$1"
+	else
+		run wget -O "$2" "$1"
+	fi
+}
+
+install_alpine() {
+	if [ -f "$LINUX_ROOT/etc/alpine-release" ] && [ $ALPINE_REINSTALL = 0 ]; then
+		note "Alpine $(cat "$LINUX_ROOT/etc/alpine-release" 2>/dev/null) is already installed in"
+		note "$LINUX_ROOT (--reinstall-alpine replaces it)."
+		return 0
+	fi
+	if [ -d "$LINUX_ROOT/etc" ] && [ ! -f "$LINUX_ROOT/etc/alpine-release" ] \
+			&& [ $ALPINE_REINSTALL = 0 ]; then
+		note "$LINUX_ROOT already holds another Linux userland; leaving it alone."
+		return 0
+	fi
+
+	local tarball=$ALPINE_TARBALL
+	local downloads="$HOME/renguin-build/downloads"
+	if [ -z "$tarball" ]; then
+		local file branch
+		file=$(alpine_latest_file)
+		if [ -n "$file" ]; then
+			branch=latest-stable
+		else
+			note "Couldn't read Alpine's release list; using $ALPINE_FALLBACK_FILE."
+			file=$ALPINE_FALLBACK_FILE
+			branch=$ALPINE_FALLBACK_BRANCH
+		fi
+		case "$file" in
+			alpine-minirootfs-*-x86_64.tar.gz) ;;
+			*) die "Unexpected file name in Alpine's release list: $file" ;;
+		esac
+		local url="$ALPINE_MIRROR/$branch/releases/x86_64/$file"
+		run mkdir -p "$downloads" || die "Couldn't create $downloads"
+		tarball="$downloads/$file"
+		if [ ! -f "$tarball" ] || [ $DRY_RUN = 1 ]; then
+			download "$url" "$tarball.part" \
+				|| die "Couldn't download $url
+Download it yourself and pass it with --alpine-tarball FILE, or skip this
+step with --no-alpine."
+			run mv "$tarball.part" "$tarball"
+		fi
+		download "$url.sha256" "$tarball.sha256" \
+			|| die "Couldn't download the checksum $url.sha256"
+		if [ $DRY_RUN = 0 ]; then
+			local want got
+			want=$(awk '{ print $1; exit }' "$tarball.sha256")
+			got=$(sha256sum "$tarball" | awk '{ print $1 }')
+			if [ -z "$want" ] || [ "$want" != "$got" ]; then
+				run rm -f "$tarball"
+				die "Checksum mismatch for $file (expected $want, got $got).
+The download was removed; run the script again."
+			fi
+			note "Checksum OK ($want)"
+		fi
+	fi
+
+	if [ $ALPINE_REINSTALL = 1 ] && [ -d "$LINUX_ROOT" ]; then
+		run rm -rf "$LINUX_ROOT" || die "Couldn't remove the old $LINUX_ROOT"
+	fi
+	run mkdir -p "$LINUX_ROOT" || die "Couldn't create $LINUX_ROOT"
+	# BFS has no hard links; tar reports any it meets and goes on, and they
+	# are copied afterwards.
+	local errors="$HOME/renguin-alpine-tar-errors.txt"
+	if [ $DRY_RUN = 1 ]; then
+		note "$ tar -xzf $tarball -C $LINUX_ROOT"
+	elif ! tar -xzf "$tarball" -C "$LINUX_ROOT" 2>"$errors"; then
+		cat "$errors" >> "$LOG"
+		sed -n "s/^tar: \(.*\): Cannot hard link to '\(.*\)'.*/\1|\2/p" \
+				"$errors" | while IFS='|' read -r link target; do
+			cp -p "$LINUX_ROOT/$target" "$LINUX_ROOT/$link" \
+				&& note "copied $target to $link (no hard links on BFS)"
+		done
+		grep -v "Cannot hard link\|Exiting with failure" "$errors" \
+			| grep -q . && die "tar couldn't extract everything; see $errors"
+	fi
+	rm -f "$errors"
+	[ $DRY_RUN = 1 ] || [ -f "$LINUX_ROOT/etc/alpine-release" ] \
+		|| die "The Alpine files aren't where expected after extracting."
+
+	# Name resolution for later network use: Haiku's own resolver settings.
+	local resolv=/boot/system/settings/network/resolv.conf
+	if [ -f "$resolv" ]; then
+		run cp "$resolv" "$LINUX_ROOT/etc/resolv.conf"
+	fi
+	note "Alpine $(cat "$LINUX_ROOT/etc/alpine-release" 2>/dev/null) installed in $LINUX_ROOT"
+}
+
+if [ $ALPINE = 1 ]; then
+	say "Installing the Alpine Linux userland (the Linux root)"
+	install_alpine
+else
+	note "Skipping the Linux userland (--no-alpine)."
+fi
+
+say "Installing the 'linux' command in $BIN_DEST"
+run mkdir -p "$BIN_DEST" || die "Couldn't create $BIN_DEST"
+if [ $DRY_RUN = 0 ]; then
+	sed "s|@LINUX_ROOT@|$LINUX_ROOT|" "$RENGUIN_DIR/tools/linux-shell.sh" \
+		> "$BIN_DEST/linux" || die "Couldn't write $BIN_DEST/linux"
+fi
+run chmod +x "$BIN_DEST/linux"
+
 # --- Done --------------------------------------------------------------------
 
 say "All done. Reboot now."
 cat <<EOF | tee -a "$LOG"
 
-After the reboot, open Terminal and run:
+After the reboot, open Terminal and run the test series:
 
-    cd ~/Desktop/renguin-tests
-    ./run-tests.sh .
-    grep -i "renguin\\|personalit" /var/log/syslog
+    ~/Desktop/renguin-tests/renguin-test-series.sh
+
+It goes level by level (setup, test programs, Linux userland, commands,
+shell and /proc), stops at the first level with a failure, and saves
+everything to ~/renguin-test-results.txt for reporting.
+
+Then try a Linux shell yourself:
+
+    linux
 
 If the machine doesn't boot: hold Shift (or press Space) at boot, choose
 "Select boot volume",

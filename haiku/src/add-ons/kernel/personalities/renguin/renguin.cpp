@@ -30,6 +30,7 @@ std_ops(int32 op, ...)
 			status_t status = renguin_futex_init();
 			if (status != B_OK)
 				return status;
+			renguin_procfs_init();
 			dprintf("renguin: Linux x86-64 personality loaded\n");
 			return B_OK;
 		}

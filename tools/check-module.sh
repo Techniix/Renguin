@@ -86,7 +86,13 @@ FLAGS="-std=gnu++17 -fsyntax-only -nostdinc -ffreestanding -fno-exceptions
 	-Wno-attributes"
 
 status=0
-for src in "$MODULE"/*.cpp; do
+# ONLY="a.cpp b.cpp": check just those module files (and skip the kernel).
+if [ -n "$ONLY" ]; then
+	SOURCES=$(for f in $ONLY; do echo "$MODULE/$f"; done)
+else
+	SOURCES=$(ls "$MODULE"/*.cpp)
+fi
+for src in $SOURCES; do
 	if "$CXX" $FLAGS $INCLUDES -I"$MODULE" -c "$src" 2>"$TMP/err"; then
 		echo "ok    $(basename "$src")"
 		grep -A3 "warning:" "$TMP/err" | grep -v "^--$" | sed 's/^/      /'
@@ -96,7 +102,7 @@ for src in "$MODULE"/*.cpp; do
 done
 
 # The kernel files the patch adds or changes, if the checkout is patched.
-if [ -f "$HAIKU/src/system/kernel/foreign_personality.cpp" ]; then
+if [ -z "$ONLY" ] && [ -f "$HAIKU/src/system/kernel/foreign_personality.cpp" ]; then
 	for f in foreign_personality.cpp team.cpp thread.cpp signal.cpp vm/vm.cpp \
 			arch/x86/arch_thread.cpp arch/x86/arch_int.cpp; do
 		if "$CXX" $FLAGS $INCLUDES -I"$HAIKU/src/system/kernel" \

@@ -677,6 +677,45 @@ from source.
     the signal frame carries in full (found by the second review pass).
     **\[V\]**
 
+26. **A `/proc` without a file system.** FreeBSD mounts linprocfs at
+    `/compat/linux/proc`. Haiku could take a file system add-on too, but the
+    paths only matter to Linux programs, so Renguin checks the *raw* path in
+    the calls that take paths (before the Linux-root lookup, which would
+    find Alpine's empty `/proc` directory) and generates the answer. Files
+    are generated at open time into an unlinked temporary file, so `read`,
+    `lseek`, `fstat` and `mmap` need no special cases; directories are FDs
+    on a placeholder directory that `getdents64` recognizes (by FD number
+    *and* node, since numbers are reused). Links into `/proc` from the
+    Linux root are caught by the root lookup in `path.cpp`. [V: compiled;
+    behavior pinned by `libc-procfs` on Linux]
+
+27. **`ppoll`/`pselect6` masks.** `_user_poll()`'s `sigMask` argument sets
+    `THREAD_FLAGS_OLD_SIGMASK`, which the kernel restores on its own exit
+    path, not through Renguin's Linux signal frames. Renguin instead uses
+    the mechanism of Haiku's `sigsuspend()`
+    (`Thread::sigsuspend_original_unblocked_mask`): `handle_signals()` then
+    puts the old mask into the handler's frame, so a handler the temporary
+    mask let through runs, and the old mask returns with `rt_sigreturn`,
+    as on Linux. [V: source; H: runtime]
+
+28. **Scratch space must stay inside the stack.** Haiku's `_user_*` calls
+    need user pointers; Renguin's scratch space below the stack pointer is
+    now bounded by the stack's own area (above its guard pages), because a
+    small thread stack or an alternate signal stack is only a few pages and
+    `user_memcpy()` would write into whatever lies below before reaching a
+    guard page. [V: source]
+
+29. **Partial progress and restarts.** Haiku's `_user_read()`/`_user_write()`
+    request a syscall restart whenever they are interrupted. A Linux call
+    that returns partial progress (`sendfile`, `readv`, `writev`) must cancel
+    that request, or the restart would discard what was already
+    transferred. [V: source]
+
+30. **Errors without a POSIX number.** `B_UNSUPPORTED` (a file system
+    without a hook, e.g. `preallocate`) has no POSIX errno; libroot's
+    `posix_fallocate()` reports it as `EOPNOTSUPP`, and so does Renguin,
+    because glibc only falls back to writing zeroes on `EOPNOTSUPP`. [V]
+
 ## Sources
 
 - FreeBSD source, commit `c502df9eb193`: [github.com/freebsd/freebsd-src](https://github.com/freebsd/freebsd-src/tree/main/sys/compat/linux)

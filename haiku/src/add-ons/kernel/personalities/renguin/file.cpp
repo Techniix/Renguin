@@ -144,6 +144,25 @@ struct PathBuffer {
 };
 
 
+/*!	For a path whose translation led into /proc (RENGUIN_STATUS_IN_PROC):
+	the Linux /proc path, copied from the scratch copy at \a userCopy and
+	normalized. 0, or a negative Linux errno.
+*/
+static int64
+proc_path_from_scratch(uint64 userCopy, char* procPath, size_t procPathSize)
+{
+	PathBuffer linuxPath;
+	if (linuxPath.path == NULL)
+		return -LX_ENOMEM;
+	if (user_strlcpy(linuxPath.path, (const char*)(addr_t)userCopy,
+			B_PATH_NAME_LENGTH) < 0) {
+		return -LX_EFAULT;
+	}
+	return renguin_proc_path(LX_AT_FDCWD, linuxPath.path, procPath,
+		procPathSize) ? 0 : -LX_ENOENT;
+}
+
+
 uint32
 renguin_current_umask()
 {
@@ -213,8 +232,13 @@ do_vector_io(int fd, uint64 iov, uint64 count, bool write)
 			? _user_write(fd, -1, (const void*)(addr_t)vec.iov_base,
 				vec.iov_len)
 			: _user_read(fd, -1, (void*)(addr_t)vec.iov_base, vec.iov_len);
-		if (done < 0)
-			return total > 0 ? total : renguin_encode(done);
+		if (done < 0) {
+			if (total > 0) {
+				renguin_cancel_restart();
+				return total;
+			}
+			return renguin_encode(done);
+		}
 		total += done;
 		if ((uint64)done < vec.iov_len)
 			break;		// short read/write ends the sequence
@@ -246,6 +270,14 @@ renguin_sys_openat(int dirfd, uint64 path, uint64 flags, uint64 mode)
 	if ((flags & LX_O_TMPFILE) == LX_O_TMPFILE)
 		return -LX_EOPNOTSUPP;
 
+	char procPath[RENGUIN_PROC_PATH_MAX];
+	int64 isProc = renguin_user_proc_path(dirfd, path, procPath,
+		sizeof(procPath));
+	if (isProc < 0)
+		return isProc;
+	if (isProc > 0)
+		return renguin_proc_open(procPath, flags);
+
 	uint32 pathFlags = 0;
 	if ((flags & LX_O_CREAT) != 0)
 		pathFlags |= RENGUIN_PATH_MAY_CREATE;
@@ -256,6 +288,11 @@ renguin_sys_openat(int dirfd, uint64 path, uint64 flags, uint64 mode)
 	renguin_scratch_init(&scratch);
 	status_t status;
 	uint64 hostPath = renguin_user_path(&scratch, path, pathFlags, &status);
+	if (status == RENGUIN_STATUS_IN_PROC) {
+		int64 result = proc_path_from_scratch(hostPath, procPath,
+			sizeof(procPath));
+		return result != 0 ? result : renguin_proc_open(procPath, flags);
+	}
 	if (status != B_OK)
 		return renguin_encode(status);
 
@@ -304,7 +341,10 @@ renguin_sys_openat(int dirfd, uint64 path, uint64 flags, uint64 mode)
 int64
 renguin_sys_close(int fd)
 {
-	return renguin_encode(_user_close(fd));
+	status_t status = _user_close(fd);
+	if (status == B_OK)
+		renguin_proc_closed(fd);
+	return renguin_encode(status);
 }
 
 
@@ -314,6 +354,9 @@ renguin_sys_lseek(int fd, int64 offset, int whence)
 	// Linux SEEK_SET/CUR/END/DATA/HOLE (0-4) match Haiku's.
 	if (whence < 0 || whence > 4)
 		return -LX_EINVAL;
+	int64 procResult;
+	if (renguin_proc_lseek(fd, offset, whence, &procResult))
+		return procResult;
 	return renguin_encode(_user_seek(fd, offset, whence));
 }
 
@@ -325,10 +368,63 @@ int64
 renguin_sys_fstat(int fd, uint64 statbuf)
 {
 	struct stat st;
+	if (renguin_proc_fstat(fd, &st))
+		return copy_stat_out(st, statbuf);
 	status_t status = vfs_read_stat(fd, NULL, false, &st, false);
 	if (status != B_OK)
 		return renguin_encode(status);
 	return copy_stat_out(st, statbuf);
+}
+
+
+/*!	stat() of a path relative to \a dirfd, with the *at() flags
+	AT_SYMLINK_NOFOLLOW and AT_EMPTY_PATH (and AT_NO_AUTOMOUNT, ignored).
+	Shared by newfstatat and statx. Returns 0 or a negative Linux errno.
+*/
+int64
+renguin_stat_at(int dirfd, uint64 path, uint64 flags, struct stat* st)
+{
+	bool traverse = (flags & LX_AT_SYMLINK_NOFOLLOW) == 0;
+
+	char procPath[RENGUIN_PROC_PATH_MAX];
+	int64 isProc = renguin_user_proc_path(dirfd, path, procPath,
+		sizeof(procPath));
+	if (isProc < 0)
+		return isProc;
+	if (isProc > 0)
+		return renguin_proc_stat(procPath, traverse, st);
+
+	PathBuffer buffer;
+	if (buffer.path == NULL)
+		return -LX_ENOMEM;
+
+	status_t status = renguin_get_user_path(path,
+		traverse ? RENGUIN_PATH_FOLLOW_LEAF : 0, buffer.path,
+		B_PATH_NAME_LENGTH);
+	if (status == RENGUIN_STATUS_IN_PROC) {
+		if (!renguin_proc_path(LX_AT_FDCWD, buffer.path, procPath,
+				sizeof(procPath))) {
+			return -LX_ENOENT;
+		}
+		return renguin_proc_stat(procPath, traverse, st);
+	}
+	if (status != B_OK)
+		return renguin_encode(status);
+
+	if (buffer.path[0] == '\0') {
+		// fstat(dirfd), or stat(".") for AT_FDCWD.
+		if ((flags & LX_AT_EMPTY_PATH) == 0)
+			return -LX_ENOENT;
+		if (renguin_proc_fstat(dirfd, st))
+			return 0;
+		if (dirfd == LX_AT_FDCWD)
+			status = vfs_read_stat(dirfd, ".", traverse, st, false);
+		else
+			status = vfs_read_stat(dirfd, NULL, traverse, st, false);
+	} else {
+		status = vfs_read_stat(dirfd, buffer.path, traverse, st, false);
+	}
+	return status != B_OK ? renguin_encode(status) : 0;
 }
 
 
@@ -339,50 +435,16 @@ renguin_sys_newfstatat(int dirfd, uint64 path, uint64 statbuf, uint64 flags)
 			| LX_AT_NO_AUTOMOUNT)) != 0) {
 		return -LX_EINVAL;
 	}
-	bool traverse = (flags & LX_AT_SYMLINK_NOFOLLOW) == 0;
-
-	PathBuffer buffer;
-	if (buffer.path == NULL)
-		return -LX_ENOMEM;
-
-	status_t status = renguin_get_user_path(path,
-		traverse ? RENGUIN_PATH_FOLLOW_LEAF : 0, buffer.path,
-		B_PATH_NAME_LENGTH);
-	if (status != B_OK)
-		return renguin_encode(status);
 
 	struct stat st;
-	if (buffer.path[0] == '\0') {
-		// fstat(dirfd), or stat(".") for AT_FDCWD.
-		if ((flags & LX_AT_EMPTY_PATH) == 0)
-			return -LX_ENOENT;
-		if (dirfd == LX_AT_FDCWD)
-			status = vfs_read_stat(dirfd, ".", traverse, &st, false);
-		else
-			status = vfs_read_stat(dirfd, NULL, traverse, &st, false);
-	} else
-		status = vfs_read_stat(dirfd, buffer.path, traverse, &st, false);
-
-	if (status != B_OK)
-		return renguin_encode(status);
+	int64 result = renguin_stat_at(dirfd, path, flags, &st);
+	if (result != 0)
+		return result;
 	return copy_stat_out(st, statbuf);
 }
 
 
 // #pragma mark - Links and access
-
-
-static bool
-is_proc_self_exe(const char* path)
-{
-	if (strcmp(path, "/proc/self/exe") == 0)
-		return true;
-	// /proc/<own pid>/exe
-	char own[32];
-	snprintf(own, sizeof(own), "/proc/%" B_PRId32 "/exe",
-		thread_get_current_thread()->team->id);
-	return strcmp(path, own) == 0;
-}
 
 
 int64
@@ -399,16 +461,13 @@ renguin_sys_readlinkat(int dirfd, uint64 path, uint64 buffer, uint64 size)
 	if (length < 0)
 		return renguin_encode(length);
 
-	// /proc/self/exe, until there is a procfs: glibc uses it for $ORIGIN and
-	// many programs use it to find their own files.
-	if (is_proc_self_exe(kernelPath.path)) {
-		renguin_team* data = renguin_current_team();
-		if (data == NULL)
-			return -LX_ENOENT;
-		strlcpy(kernelPath.path, data->exe_path, B_PATH_NAME_LENGTH);
-		renguin_host_to_linux_path(kernelPath.path);
-		size_t exeLength = strlen(kernelPath.path);
-		size_t toCopy = exeLength < size ? exeLength : (size_t)size;
+	char procPath[RENGUIN_PROC_PATH_MAX];
+	if (renguin_proc_path(dirfd, kernelPath.path, procPath, sizeof(procPath))) {
+		int64 length = renguin_proc_readlink(procPath, kernelPath.path,
+			B_PATH_NAME_LENGTH);
+		if (length < 0)
+			return length;
+		size_t toCopy = (uint64)length < size ? (size_t)length : (size_t)size;
 		if (renguin_copy_out(buffer, kernelPath.path, toCopy) != B_OK)
 			return -LX_EFAULT;
 		return toCopy;
@@ -416,6 +475,20 @@ renguin_sys_readlinkat(int dirfd, uint64 path, uint64 buffer, uint64 size)
 
 	status_t status = renguin_get_user_path(path, 0, kernelPath.path,
 		B_PATH_NAME_LENGTH);
+	if (status == RENGUIN_STATUS_IN_PROC) {
+		if (!renguin_proc_path(LX_AT_FDCWD, kernelPath.path, procPath,
+				sizeof(procPath))) {
+			return -LX_ENOENT;
+		}
+		int64 length = renguin_proc_readlink(procPath, kernelPath.path,
+			B_PATH_NAME_LENGTH);
+		if (length < 0)
+			return length;
+		size_t toCopy = (uint64)length < size ? (size_t)length : (size_t)size;
+		if (renguin_copy_out(buffer, kernelPath.path, toCopy) != B_OK)
+			return -LX_EFAULT;
+		return toCopy;
+	}
 	if (status != B_OK)
 		return renguin_encode(status);
 
@@ -464,11 +537,24 @@ renguin_sys_faccessat(int dirfd, uint64 path, uint64 mode, uint64 flags)
 		return -LX_EINVAL;
 	}
 
+	char procPath[RENGUIN_PROC_PATH_MAX];
+	int64 isProc = renguin_user_proc_path(dirfd, path, procPath,
+		sizeof(procPath));
+	if (isProc < 0)
+		return isProc;
+	if (isProc > 0)
+		return renguin_proc_access(procPath, (int)mode);
+
 	renguin_scratch scratch;
 	renguin_scratch_init(&scratch);
 	status_t status;
 	uint64 hostPath = renguin_user_path(&scratch, path,
 		RENGUIN_PATH_FOLLOW_LEAF, &status);
+	if (status == RENGUIN_STATUS_IN_PROC) {
+		int64 result = proc_path_from_scratch(hostPath, procPath,
+			sizeof(procPath));
+		return result != 0 ? result : renguin_proc_access(procPath, (int)mode);
+	}
 	if (status != B_OK)
 		return renguin_encode(status);
 
@@ -498,6 +584,10 @@ renguin_sys_getdents64(int fd, uint64 buffer, uint64 count)
 	}
 	if (count > 64 * 1024)
 		count = 64 * 1024;
+
+	int64 procResult;
+	if (renguin_proc_getdents(fd, buffer, count, &procResult))
+		return procResult;
 
 	ssize_t entries = _user_read_dir(fd, (struct dirent*)(addr_t)buffer,
 		(size_t)count, 0x7fffffff);
@@ -614,9 +704,21 @@ renguin_sys_fchdir(int fd)
 }
 
 
+/*!	The directory FD of a /proc directory is really open on a placeholder
+	directory: nothing may be created or changed relative to it.
+*/
+bool
+renguin_proc_dirfd_refused(int dirfd)
+{
+	return dirfd != LX_AT_FDCWD && renguin_proc_is_dir_fd(dirfd);
+}
+
+
 int64
 renguin_sys_mkdirat(int dirfd, uint64 path, uint64 mode)
 {
+	if (renguin_proc_dirfd_refused(dirfd))
+		return -LX_EACCES;
 	renguin_scratch scratch;
 	renguin_scratch_init(&scratch);
 	status_t status;
@@ -635,6 +737,8 @@ renguin_sys_unlinkat(int dirfd, uint64 path, uint64 flags)
 {
 	if ((flags & ~(uint64)LX_AT_REMOVEDIR) != 0)
 		return -LX_EINVAL;
+	if (renguin_proc_dirfd_refused(dirfd))
+		return -LX_EACCES;
 
 	renguin_scratch scratch;
 	renguin_scratch_init(&scratch);
@@ -655,6 +759,10 @@ int64
 renguin_sys_renameat(int olddirfd, uint64 oldpath, int newdirfd,
 	uint64 newpath)
 {
+	if (renguin_proc_dirfd_refused(olddirfd)
+		|| renguin_proc_dirfd_refused(newdirfd)) {
+		return -LX_EACCES;
+	}
 	renguin_scratch scratch;
 	renguin_scratch_init(&scratch);
 	status_t status;
@@ -705,7 +813,10 @@ renguin_sys_ftruncate(int fd, int64 length)
 int64
 renguin_sys_dup(int fd)
 {
-	return renguin_encode(_user_dup(fd));
+	int result = _user_dup(fd);
+	if (result >= 0)
+		renguin_proc_dup(fd, result);
+	return renguin_encode(result);
 }
 
 
@@ -727,7 +838,10 @@ renguin_sys_dup3(int oldfd, int newfd, uint64 flags, bool isDup2)
 	}
 
 	int haikuFlags = (flags & LX_O_CLOEXEC) != 0 ? O_CLOEXEC : 0;
-	return renguin_encode(_user_dup2(oldfd, newfd, haikuFlags));
+	int result = _user_dup2(oldfd, newfd, haikuFlags);
+	if (result >= 0)
+		renguin_proc_dup(oldfd, result);
+	return renguin_encode(result);
 }
 
 
@@ -822,10 +936,14 @@ renguin_sys_fcntl(int fd, uint64 cmd, uint64 arg)
 {
 	switch (cmd) {
 		case LX_F_DUPFD:
-			return renguin_encode(_user_fcntl(fd, F_DUPFD, (size_t)arg));
 		case LX_F_DUPFD_CLOEXEC:
-			return renguin_encode(_user_fcntl(fd, F_DUPFD_CLOEXEC,
-				(size_t)arg));
+		{
+			int result = _user_fcntl(fd, cmd == LX_F_DUPFD
+				? F_DUPFD : F_DUPFD_CLOEXEC, (size_t)arg);
+			if (result >= 0)
+				renguin_proc_dup(fd, result);
+			return renguin_encode(result);
+		}
 
 		case LX_F_GETFD:
 			// FD_CLOEXEC is 1 on both systems.

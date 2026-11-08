@@ -14,7 +14,8 @@
  * (sys/amd64/linux/linux_sysvec.c).
  *
  * Handlers live in file.cpp, mem.cpp, misc.cpp, process.cpp, tty.cpp,
- * exec.cpp, threads.cpp, futex.cpp and signal.cpp; this
+ * exec.cpp, threads.cpp, futex.cpp, signal.cpp, fsops.cpp, poll.cpp,
+ * procfs.cpp and sysinfo.cpp; this
  * file routes to them. Anything not implemented returns -ENOSYS and is logged
  * once per team and call number. The numbers are checked against
  * abi/linux_syscall_names.h (generated from FreeBSD's syscalls.master) by
@@ -53,6 +54,7 @@ enum {
 	LINUX_stat				= 4,
 	LINUX_fstat				= 5,
 	LINUX_lstat				= 6,
+	LINUX_poll				= 7,
 	LINUX_lseek				= 8,
 	LINUX_mmap				= 9,
 	LINUX_mprotect			= 10,
@@ -68,6 +70,7 @@ enum {
 	LINUX_writev			= 20,
 	LINUX_access			= 21,
 	LINUX_pipe				= 22,
+	LINUX_select			= 23,
 	LINUX_sched_yield		= 24,
 	LINUX_mremap			= 25,
 	LINUX_msync				= 26,
@@ -80,6 +83,7 @@ enum {
 	LINUX_alarm				= 37,
 	LINUX_setitimer			= 38,
 	LINUX_getpid			= 39,
+	LINUX_sendfile			= 40,
 	LINUX_clone				= 56,
 	LINUX_fork				= 57,
 	LINUX_vfork				= 58,
@@ -89,8 +93,10 @@ enum {
 	LINUX_kill				= 62,
 	LINUX_uname				= 63,
 	LINUX_fcntl				= 72,
+	LINUX_flock				= 73,
 	LINUX_fsync				= 74,
 	LINUX_fdatasync			= 75,
+	LINUX_truncate			= 76,
 	LINUX_ftruncate			= 77,
 	LINUX_getcwd			= 79,
 	LINUX_chdir				= 80,
@@ -98,32 +104,86 @@ enum {
 	LINUX_rename			= 82,
 	LINUX_mkdir				= 83,
 	LINUX_rmdir				= 84,
+	LINUX_creat				= 85,
+	LINUX_link				= 86,
 	LINUX_unlink			= 87,
+	LINUX_symlink			= 88,
 	LINUX_readlink			= 89,
+	LINUX_chmod				= 90,
+	LINUX_fchmod			= 91,
+	LINUX_chown				= 92,
+	LINUX_fchown			= 93,
+	LINUX_lchown			= 94,
 	LINUX_umask				= 95,
 	LINUX_gettimeofday		= 96,
 	LINUX_getrlimit			= 97,
+	LINUX_getrusage			= 98,
+	LINUX_sysinfo			= 99,
+	LINUX_times				= 100,
 	LINUX_getuid			= 102,
 	LINUX_getgid			= 104,
+	LINUX_setuid			= 105,
+	LINUX_setgid			= 106,
 	LINUX_geteuid			= 107,
 	LINUX_getegid			= 108,
 	LINUX_setpgid			= 109,
 	LINUX_getppid			= 110,
 	LINUX_getpgrp			= 111,
 	LINUX_setsid			= 112,
+	LINUX_setreuid			= 113,
+	LINUX_setregid			= 114,
+	LINUX_getgroups			= 115,
+	LINUX_setgroups			= 116,
+	LINUX_setresuid			= 117,
 	LINUX_getresuid			= 118,
+	LINUX_setresgid			= 119,
 	LINUX_getresgid			= 120,
 	LINUX_getpgid			= 121,
+	LINUX_setfsuid			= 122,
+	LINUX_setfsgid			= 123,
 	LINUX_getsid			= 124,
 	LINUX_rt_sigpending		= 127,
 	LINUX_rt_sigtimedwait	= 128,
 	LINUX_rt_sigqueueinfo	= 129,
 	LINUX_rt_sigsuspend		= 130,
 	LINUX_sigaltstack		= 131,
+	LINUX_utime				= 132,
+	LINUX_mknod				= 133,
+	LINUX_personality		= 135,
+	LINUX_statfs			= 137,
+	LINUX_fstatfs			= 138,
+	LINUX_getpriority		= 140,
+	LINUX_setpriority		= 141,
+	LINUX_sched_setparam	= 142,
+	LINUX_sched_getparam	= 143,
+	LINUX_sched_setscheduler = 144,
+	LINUX_sched_getscheduler = 145,
+	LINUX_sched_get_priority_max = 146,
+	LINUX_sched_get_priority_min = 147,
+	LINUX_sched_rr_get_interval = 148,
+	LINUX_mlock				= 149,
+	LINUX_munlock			= 150,
+	LINUX_mlockall			= 151,
+	LINUX_munlockall		= 152,
 	LINUX_prctl				= 157,
 	LINUX_arch_prctl		= 158,
 	LINUX_setrlimit			= 160,
+	LINUX_chroot			= 161,
+	LINUX_sync				= 162,
 	LINUX_gettid			= 186,
+	LINUX_readahead			= 187,
+	LINUX_setxattr			= 188,
+	LINUX_lsetxattr			= 189,
+	LINUX_fsetxattr			= 190,
+	LINUX_getxattr			= 191,
+	LINUX_lgetxattr			= 192,
+	LINUX_fgetxattr			= 193,
+	LINUX_listxattr			= 194,
+	LINUX_llistxattr		= 195,
+	LINUX_flistxattr		= 196,
+	LINUX_removexattr		= 197,
+	LINUX_lremovexattr		= 198,
+	LINUX_fremovexattr		= 199,
 	LINUX_tkill				= 200,
 	LINUX_time				= 201,
 	LINUX_futex				= 202,
@@ -131,31 +191,48 @@ enum {
 	LINUX_sched_getaffinity	= 204,
 	LINUX_getdents64		= 217,
 	LINUX_set_tid_address	= 218,
+	LINUX_fadvise64			= 221,
 	LINUX_clock_gettime		= 228,
 	LINUX_clock_getres		= 229,
 	LINUX_clock_nanosleep	= 230,
 	LINUX_exit_group		= 231,
 	LINUX_tgkill			= 234,
+	LINUX_utimes			= 235,
 	LINUX_openat			= 257,
 	LINUX_mkdirat			= 258,
+	LINUX_mknodat			= 259,
+	LINUX_fchownat			= 260,
+	LINUX_futimesat			= 261,
 	LINUX_newfstatat		= 262,
 	LINUX_unlinkat			= 263,
 	LINUX_renameat			= 264,
+	LINUX_linkat			= 265,
+	LINUX_symlinkat			= 266,
 	LINUX_readlinkat		= 267,
+	LINUX_fchmodat			= 268,
 	LINUX_faccessat			= 269,
+	LINUX_pselect6			= 270,
+	LINUX_ppoll				= 271,
 	LINUX_set_robust_list	= 273,
 	LINUX_get_robust_list	= 274,
+	LINUX_sync_file_range	= 277,
+	LINUX_utimensat			= 280,
+	LINUX_fallocate			= 285,
 	LINUX_dup3				= 292,
-	LINUX_rt_tgsigqueueinfo	= 297,
 	LINUX_pipe2				= 293,
+	LINUX_rt_tgsigqueueinfo	= 297,
 	LINUX_prlimit64			= 302,
+	LINUX_syncfs			= 306,
 	LINUX_getcpu			= 309,
 	LINUX_renameat2			= 316,
 	LINUX_getrandom			= 318,
+	LINUX_mlock2			= 325,
+	LINUX_copy_file_range	= 326,
 	LINUX_statx				= 332,
 	LINUX_rseq				= 334,
 	LINUX_clone3			= 435,
 	LINUX_faccessat2		= 439,
+	LINUX_fchmodat2			= 452,
 };
 
 
@@ -327,9 +404,142 @@ renguin_syscall(struct iframe* frame)
 		case LINUX_umask:
 			result = renguin_sys_umask(a1);
 			break;
-		// statx: glibc and coreutils fall back to newfstatat on ENOSYS.
 		case LINUX_statx:
+			result = renguin_sys_statx((int)a1, a2, a3, a4, a5);
+			break;
+
+		// --- More file system calls (fsops.cpp) ---
+		case LINUX_statfs:
+			result = renguin_sys_statfs(a1, a2);
+			break;
+		case LINUX_fstatfs:
+			result = renguin_sys_fstatfs((int)a1, a2);
+			break;
+		case LINUX_chmod:
+			result = renguin_sys_fchmodat(LX_AT_FDCWD, a1, a2, 0);
+			break;
+		case LINUX_fchmod:
+			result = renguin_sys_fchmod((int)a1, a2);
+			break;
+		case LINUX_fchmodat:
+			result = renguin_sys_fchmodat((int)a1, a2, a3, 0);
+			break;
+		case LINUX_fchmodat2:
+			result = renguin_sys_fchmodat((int)a1, a2, a3, a4);
+			break;
+		case LINUX_chown:
+			result = renguin_sys_fchownat(LX_AT_FDCWD, a1, a2, a3, 0);
+			break;
+		case LINUX_lchown:
+			result = renguin_sys_fchownat(LX_AT_FDCWD, a1, a2, a3,
+				LX_AT_SYMLINK_NOFOLLOW);
+			break;
+		case LINUX_fchown:
+			result = renguin_sys_fchown((int)a1, a2, a3);
+			break;
+		case LINUX_fchownat:
+			result = renguin_sys_fchownat((int)a1, a2, a3, a4, a5);
+			break;
+		case LINUX_utimensat:
+			result = renguin_sys_utimensat((int)a1, a2, a3, a4);
+			break;
+		case LINUX_utimes:
+			result = renguin_sys_futimesat(LX_AT_FDCWD, a1, a2);
+			break;
+		case LINUX_futimesat:
+			result = renguin_sys_futimesat((int)a1, a2, a3);
+			break;
+		case LINUX_utime:
+			result = renguin_sys_utime(a1, a2);
+			break;
+		case LINUX_link:
+			result = renguin_sys_linkat(LX_AT_FDCWD, a1, LX_AT_FDCWD, a2, 0);
+			break;
+		case LINUX_linkat:
+			result = renguin_sys_linkat((int)a1, a2, (int)a3, a4, a5);
+			break;
+		case LINUX_symlink:
+			result = renguin_sys_symlinkat(a1, LX_AT_FDCWD, a2);
+			break;
+		case LINUX_symlinkat:
+			result = renguin_sys_symlinkat(a1, (int)a2, a3);
+			break;
+		case LINUX_mknod:
+			result = renguin_sys_mknodat(LX_AT_FDCWD, a1, a2, a3);
+			break;
+		case LINUX_mknodat:
+			result = renguin_sys_mknodat((int)a1, a2, a3, a4);
+			break;
+		case LINUX_creat:
+			result = renguin_sys_openat(LX_AT_FDCWD, a1,
+				LX_O_CREAT | LX_O_WRONLY | LX_O_TRUNC, a2);
+			break;
+		case LINUX_truncate:
+			result = renguin_sys_truncate(a1, (int64)a2);
+			break;
+		case LINUX_fadvise64:
+			result = renguin_sys_fadvise64((int)a1, (int64)a2, (int64)a3, a4);
+			break;
+		case LINUX_readahead:
+			result = renguin_sys_readahead((int)a1, (int64)a2, a3);
+			break;
+		case LINUX_sync_file_range:
+			result = renguin_sys_fadvise64((int)a1, 0, 0, 0) == -LX_EBADF
+				? -LX_EBADF : 0;
+			break;
+		case LINUX_fallocate:
+			result = renguin_sys_fallocate((int)a1, a2, (int64)a3, (int64)a4);
+			break;
+		case LINUX_sync:
+			result = renguin_sys_sync();
+			break;
+		case LINUX_syncfs:
+			result = renguin_sys_syncfs((int)a1);
+			break;
+		case LINUX_flock:
+			result = renguin_sys_flock((int)a1, a2);
+			break;
+		case LINUX_sendfile:
+			result = renguin_sys_sendfile((int)a1, (int)a2, a3, a4);
+			break;
+		// Extended attributes: Haiku has them, but not in Linux's
+		// namespaces (user., security., system.); report none. ls, cp and
+		// tar treat EOPNOTSUPP as "no ACLs/attributes".
+		case LINUX_setxattr:
+		case LINUX_lsetxattr:
+		case LINUX_fsetxattr:
+		case LINUX_getxattr:
+		case LINUX_lgetxattr:
+		case LINUX_fgetxattr:
+		case LINUX_listxattr:
+		case LINUX_llistxattr:
+		case LINUX_flistxattr:
+		case LINUX_removexattr:
+		case LINUX_lremovexattr:
+		case LINUX_fremovexattr:
+			result = -LX_EOPNOTSUPP;
+			break;
+		// cp and others fall back to read/write; not logged.
+		case LINUX_copy_file_range:
 			result = -LX_ENOSYS;
+			break;
+		case LINUX_chroot:
+			result = -LX_EPERM;
+			break;
+
+		// --- Waiting for descriptors (poll.cpp) ---
+		case LINUX_poll:
+			result = renguin_sys_poll(a1, a2, (int64)a3);
+			break;
+		case LINUX_ppoll:
+			result = renguin_sys_ppoll(a1, a2, a3, a4, a5);
+			break;
+		case LINUX_select:
+			result = renguin_sys_select((int64)(int32)a1, a2, a3, a4, a5);
+			break;
+		case LINUX_pselect6:
+			result = renguin_sys_pselect6((int64)(int32)a1, a2, a3, a4, a5,
+				a6);
 			break;
 
 		// --- Descriptors (file.cpp) ---
@@ -465,6 +675,86 @@ renguin_syscall(struct iframe* frame)
 		case LINUX_tkill:
 			result = renguin_sys_tgkill(-1, (int64)a1, (int64)a2);
 			break;
+		case LINUX_setuid:
+			result = renguin_sys_setresuid(a1, (uint32)-1, (uint32)-1, true);
+			break;
+		case LINUX_setgid:
+			result = renguin_sys_setresgid(a1, (uint32)-1, (uint32)-1, true);
+			break;
+		case LINUX_setreuid:
+			result = renguin_sys_setresuid(a1, a2, (uint32)-1, false);
+			break;
+		case LINUX_setregid:
+			result = renguin_sys_setresgid(a1, a2, (uint32)-1, false);
+			break;
+		case LINUX_setresuid:
+			result = renguin_sys_setresuid(a1, a2, a3, false);
+			break;
+		case LINUX_setresgid:
+			result = renguin_sys_setresgid(a1, a2, a3, false);
+			break;
+		case LINUX_setfsuid:
+			result = renguin_sys_setfsuid(a1);
+			break;
+		case LINUX_setfsgid:
+			result = renguin_sys_setfsgid(a1);
+			break;
+		case LINUX_getgroups:
+			result = renguin_sys_getgroups((int64)a1, a2);
+			break;
+		case LINUX_setgroups:
+			result = renguin_sys_setgroups((int64)a1, a2);
+			break;
+		case LINUX_sysinfo:
+			result = renguin_sys_sysinfo(a1);
+			break;
+		case LINUX_times:
+			result = renguin_sys_times(a1);
+			break;
+		case LINUX_getrusage:
+			result = renguin_sys_getrusage((int64)a1, a2);
+			break;
+		case LINUX_getpriority:
+			result = renguin_sys_getpriority((int64)(int32)a1,
+				(int64)(int32)a2);
+			break;
+		case LINUX_setpriority:
+			result = renguin_sys_setpriority((int64)(int32)a1,
+				(int64)(int32)a2, (int64)(int32)a3);
+			break;
+		case LINUX_sched_getscheduler:
+			result = renguin_sys_sched_getscheduler((int64)a1);
+			break;
+		case LINUX_sched_setscheduler:
+			result = renguin_sys_sched_setscheduler((int64)a1, a2, a3);
+			break;
+		case LINUX_sched_getparam:
+			result = renguin_sys_sched_getparam((int64)a1, a2);
+			break;
+		case LINUX_sched_setparam:
+			result = renguin_sys_sched_setparam((int64)a1, a2);
+			break;
+		case LINUX_sched_get_priority_max:
+			result = renguin_sys_sched_get_priority(a1, true);
+			break;
+		case LINUX_sched_get_priority_min:
+			result = renguin_sys_sched_get_priority(a1, false);
+			break;
+		case LINUX_sched_rr_get_interval:
+			result = renguin_sys_sched_rr_get_interval((int64)a1, a2);
+			break;
+		case LINUX_personality:
+			result = renguin_sys_personality(a1);
+			break;
+		// Memory locking: Haiku does not page out locked memory on request
+		// from userland; accepted as Linux would for small amounts.
+		case LINUX_mlock:
+		case LINUX_munlock:
+		case LINUX_mlock2:
+		case LINUX_mlockall:
+		case LINUX_munlockall:
+			result = 0;
+			break;
 		case LINUX_prlimit64:
 			result = renguin_sys_prlimit64((int64)a1, a2, a3, a4);
 			break;
@@ -595,6 +885,9 @@ renguin_syscall(struct iframe* frame)
 			case LINUX_ioctl:
 			case LINUX_open:
 			case LINUX_openat:
+			case LINUX_creat:
+			case LINUX_flock:
+			case LINUX_sendfile:
 				renguin_set_restart(RENGUIN_RESTART_SYS, NULL);
 				break;
 		}

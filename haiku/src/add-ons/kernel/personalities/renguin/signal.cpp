@@ -815,7 +815,66 @@ renguin_sys_rt_tgsigqueueinfo(int64 tgid, int64 tid, uint64 signal,
 }
 
 
+// #pragma mark - temporary masks
+
+
+/*!	Installs \a linuxMask for the duration of a wait (ppoll, pselect6), the
+	way Haiku's sigsuspend_internal() does: returns the mask to go back to.
+	Pass it to renguin_pop_signal_mask() when the wait is over.
+*/
+sigset_t
+renguin_push_signal_mask(uint64 linuxMask)
+{
+	Thread* thread = thread_get_current_thread();
+	sigset_t oldMask;
+	{
+		InterruptsSpinLocker locker(thread->team->signal_lock);
+		// After a restart the mask in effect is still the temporary one.
+		oldMask = thread->sigsuspend_original_unblocked_mask != 0
+			? ~thread->sigsuspend_original_unblocked_mask
+			: thread->sig_block_mask;
+		thread->sigsuspend_original_unblocked_mask = 0;
+	}
+	sigset_t mask = mask_to_haiku(linuxMask);
+	sigprocmask(SIG_SETMASK, &mask, NULL);
+	return oldMask;
+}
+
+
+/*!	Ends a temporary mask. When the wait was interrupted, the temporary
+	mask stays until the signal is handled: handle_signals() puts the old
+	one in the handler's frame (so it returns when the handler does), or
+	restarts the call if no handler ran.
+*/
+void
+renguin_pop_signal_mask(sigset_t oldMask, bool interrupted)
+{
+	if (!interrupted) {
+		sigprocmask(SIG_SETMASK, &oldMask, NULL);
+		return;
+	}
+	Thread* thread = thread_get_current_thread();
+	InterruptsSpinLocker locker(thread->team->signal_lock);
+	thread->sigsuspend_original_unblocked_mask = ~oldMask;
+		// never 0: KILL and STOP are never blocked
+}
+
+
 // #pragma mark - syscall restart
+
+
+/*!	For calls that return partial progress after a signal interrupted a
+	later step: Haiku's _user_read()/_user_write() asked for a restart when
+	they were interrupted, but the call is returning what it did, which
+	must not be thrown away by re-running it.
+*/
+void
+renguin_cancel_restart()
+{
+	Thread* thread = thread_get_current_thread();
+	if ((thread->flags & THREAD_FLAGS_RESTART_SYSCALL) != 0)
+		atomic_and(&thread->flags, ~THREAD_FLAGS_RESTART_SYSCALL);
+}
 
 
 void

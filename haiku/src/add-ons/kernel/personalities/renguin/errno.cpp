@@ -25,6 +25,11 @@ renguin_errno_from_haiku(status_t status)
 	// Fast path: success and the generic failure.
 	if (status >= B_OK)
 		return 0;
+	if (status == RENGUIN_STATUS_IN_PROC)
+		return LINUX_EACCES;		// creating or changing things in /proc
+	if (status == B_UNSUPPORTED)
+		return LINUX_EOPNOTSUPPORT;	// a hook the file system lacks (as
+									// libroot's posix_fallocate() maps it)
 
 	// Translate POSIX-range Haiku errors. B_TO_POSIX_ERROR() maps a Haiku
 	// status_t to its POSIX errno; values outside the POSIX range come back

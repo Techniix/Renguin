@@ -18,5 +18,7 @@ tests/linux/poc/threads
 tests/linux/poc/pthread
 tests/linux/poc/signals
 tests/linux/poc/libc-signals
+tests/linux/poc/libc-fs
+tests/linux/poc/libc-procfs
 tests/linux/poc/renguin-brand
 tests/linux/poc/branded

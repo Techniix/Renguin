@@ -10,7 +10,10 @@ to get there. Please report what happens (section 8).
 On an x86-64 Haiku machine with a Haiku source checkout, one script does
 everything: it updates Renguin, applies (or refreshes) the kernel patch,
 builds the patched `haiku` and `haiku_devel` packages and the module,
-installs them, and copies the test programs to your Desktop.
+installs them, copies the test programs and the test series to your
+Desktop, downloads and installs an Alpine Linux userland (the Linux root,
+checksum-verified), and installs a `linux` command that opens a Linux
+shell.
 
 ```sh
 mkdir -p ~/renguin-build && cd ~/renguin-build
@@ -19,7 +22,34 @@ git clone https://review.haiku-os.org/haiku.git haiku     # skip if you have it
 ~/renguin-build/renguin/tools/haiku-test-install.sh
 ```
 
-Then reboot and run the tests (section 5).
+Then reboot and run the test series:
+
+```sh
+~/Desktop/renguin-tests/renguin-test-series.sh
+```
+
+It checks things in order, from the most basic up, and stops at the first
+level with a failure so you know where to look:
+
+| Level | Checks |
+| --- | --- |
+| 1. Setup | Haiku x86-64, the module is installed, the smallest Linux program (`hello`) runs, the kernel loaded the module |
+| 2. Test suite | the 18 prebuilt test programs (`run-tests.sh`) |
+| 3. Linux userland | Alpine's busybox starts, `uname` says Linux, files come from the Linux root, the shell runs |
+| 4. Everyday commands | `ls`, `cat`, `cp`, `mv`, `ln`, `chmod`, `touch -d`, `find`, `grep`, `sed`, `awk`, `sort`, `tar`, `gzip`, `dd`, `du`, `df`, `date`, `id`, ... |
+| 5. Shell and `/proc` | pipelines, scripts, traps, killing children, `ps`, `top`, `free`, `uptime`, `mount`, `pgrep`, `timeout`, `stat -f` |
+
+Everything (with the Renguin lines from the system log) is saved to
+`~/renguin-test-results.txt`: that file is the thing to send. Options:
+`--level N` stops after level N; `--keep-going` runs every level even after
+a failure.
+
+After that, try the interactive side yourself (section 6):
+
+```sh
+linux                 # a Linux shell; "exit" returns to Haiku
+linux uname -a        # or one command
+```
 
 **Updating later:** run the same command again. It pulls the latest Renguin,
 refreshes the kernel patch if it changed, rebuilds only what changed, and
@@ -35,6 +65,9 @@ Useful options:
 | `--module-only` | after a module-only change: rebuild and install just the module, no packages. Refuses (and says so) when the kernel patch has changed since the tree was last patched, because a newer module would not load on the older kernel |
 | `--yes` | don't ask before installing packages |
 | `--dry-run` | show what it would do |
+| `--no-alpine` | don't install the Alpine userland |
+| `--alpine-tarball FILE` | install Alpine from a downloaded `alpine-minirootfs-*-x86_64.tar.gz` instead of fetching it |
+| `--reinstall-alpine` | replace the installed Alpine (for example with a newer release) |
 | `--revert` | remove the module and go back to the repository's system packages |
 
 Before changing anything, `pkgman` shows what it will install and asks.
@@ -198,7 +231,7 @@ library (`libc6-dev` on Debian/Ubuntu):
 ```sh
 cd /path/to/renguin/tests/linux/poc
 make                 # builds and brands everything
-./run-tests.sh .     # on Linux: 16 passed, 0 failed
+./run-tests.sh .     # on Linux: 18 passed, 0 failed
 ```
 
 | Program | What it exercises | Needs |
@@ -250,7 +283,7 @@ Open Terminal:
 ```sh
 cd ~/Desktop/renguin-tests
 ./hello ; echo $?            # expect: hello   then   42
-./run-tests.sh .             # expect: 16 passed, 0 failed
+./run-tests.sh .             # expect: 18 passed, 0 failed
 ./libc hi                    # expect: hello from libc, argc=2 hi  (exit 3)
 ./threads                    # expect: ok
 ./pthread                    # expect: eight result lines, then ok
@@ -278,8 +311,10 @@ ELF interpreter (`ld-musl` or `ld-linux`), and looks absolute paths up in a
 Linux root first, like FreeBSD's `/compat/linux`. The root is
 `/boot/system/non-packaged/compat/linux`.
 
-The easiest userland to try is **Alpine's minirootfs** (about 3 MB, musl).
-Download `alpine-minirootfs-<version>-x86_64.tar.gz` from
+`haiku-test-install.sh` installs Alpine for you (unless `--no-alpine`) and
+adds the `linux` command, so with the script you can skip to the commands
+below. To do it by hand: the easiest userland is **Alpine's minirootfs**
+(about 3 MB, musl). Download `alpine-minirootfs-<version>-x86_64.tar.gz` from
 <https://alpinelinux.org/downloads/> (section "Mini root filesystem") in
 WebPositive, then:
 
@@ -328,6 +363,45 @@ in the Linux root (such as `/boot/home`) still resolve to Haiku's own.
 A glibc userland (Debian or Ubuntu, for example from `debootstrap` on Linux)
 works the same way: put it in the same directory and run its programs.
 
+### Interactive checks (the `linux` command)
+
+The test series covers commands that print something checkable. These need
+a person at the keyboard; try them in `linux`, and note which work:
+
+- Line editing: arrow keys, history (up arrow), Tab completion of file names.
+- Ctrl-C stops `sleep 100`; Ctrl-Z suspends it, `jobs` lists it, `fg` brings
+  it back.
+- `vi /tmp/x` (busybox vi): typing, `:wq`. `less /etc/passwd`, `q` to quit.
+- `top` refreshes every few seconds; `q` quits. Resizing the Terminal window
+  while it runs.
+- `cat /proc/cpuinfo`, `ps`, `free`, `df -h`, `mount`, `ls /proc`,
+  `ls -l /proc/self/fd`.
+- `ls /boot/home` (a Haiku path, seen from Linux).
+
+### What `/proc` does and doesn't do yet
+
+Renguin generates `/proc` itself (like FreeBSD's linprocfs, but without a
+mount): the process directories (`stat`, `status`, `statm`, `cmdline`,
+`environ`, `comm`, `maps`, `mounts`, `mountinfo`, `cgroup`, `exe`, `cwd`,
+`root`, `fd/`, `task/`), `self` and `thread-self`, the system files
+(`cpuinfo`, `meminfo`, `stat`, `uptime`, `loadavg`, `version`,
+`filesystems`, `mounts`, `swaps`) and a few `/proc/sys` values. Links into
+`/proc` from the Linux root (Alpine's `/etc/mtab`) work. Known gaps:
+
+- `cd /proc` fails ("Permission denied"); use full paths (`ls /proc/self`).
+- Paths that go *through* a `/proc` link (`/proc/self/root/etc/passwd`,
+  `/proc/self/cwd/file`) are not found.
+- No `/proc/net`, `/proc/<pid>/io`, `/proc/<pid>/limits`, `/proc/sys/net`.
+- Other processes' `cmdline` is Haiku's copy of the arguments (spaces
+  between them, at most 64 characters); a process's own is exact.
+- Each open of a `/proc` file writes it to a temporary file in
+  `/boot/system/cache/tmp` and deletes it right away.
+
+Other known differences: BFS has no hard links (`ln` without `-s` fails with
+"Operation not permitted", as on Linux file systems without them), `epoll`, `eventfd` and sockets are not there
+yet (programs that need them, such as `wget` or `ping`, log "unimplemented
+Linux syscall" lines), and extended attributes report "not supported".
+
 ---
 
 ## 7. Iterating: updating only the module
@@ -359,6 +433,7 @@ to "not an executable". That is a handy way to boot past a broken module.
 - `grep -i "renguin\|personalit" /var/log/syslog`
 - For a crash or KDL: the backtrace (`bt`) and the last lines of the serial
   log.
+- `~/renguin-test-results.txt` from `renguin-test-series.sh`.
 - If you tried Alpine: which busybox commands worked and which did not, with
   their syslog lines.
 - If `threads` or `pthread` fails or times out: its output (it names the
@@ -388,7 +463,7 @@ to "not an executable". That is a handy way to boot past a broken module.
   assembles the patched `interrupts.S`.
 - `tools/check-syscall-numbers.py` checks all 110 dispatched syscall numbers
   against FreeBSD's `syscalls.master`.
-- All 16 test programs are built and pass on real Linux, establishing the
+- All 18 test programs are built and pass on real Linux, establishing the
   expected results (the thread tests 300 and 100 runs in a row);
   `strace` confirms every syscall they make is implemented.
 - `tools/futex-host-test/run.sh` runs the futex implementation itself

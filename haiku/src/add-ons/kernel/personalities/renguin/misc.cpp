@@ -121,12 +121,9 @@ renguin_sys_uname(uint64 buffer)
 	linux_utsname info;
 	memset(&info, 0, sizeof(info));
 	strlcpy(info.sysname, "Linux", sizeof(info.sysname));
-	strlcpy(info.nodename, "haiku", sizeof(info.nodename));
-	// Report a modern-enough kernel; glibc refuses to start on kernels older
-	// than the one it was configured for (3.2 on current distributions).
-	// FreeBSD reports 5.15 by default (compat.linux.osrelease).
-	strlcpy(info.release, "6.1.0-renguin", sizeof(info.release));
-	strlcpy(info.version, "#1 SMP Renguin on Haiku", sizeof(info.version));
+	strlcpy(info.nodename, RENGUIN_LINUX_HOSTNAME, sizeof(info.nodename));
+	strlcpy(info.release, RENGUIN_LINUX_RELEASE, sizeof(info.release));
+	strlcpy(info.version, RENGUIN_LINUX_VERSION, sizeof(info.version));
 	strlcpy(info.machine, "x86_64", sizeof(info.machine));
 	strlcpy(info.domainname, "(none)", sizeof(info.domainname));
 

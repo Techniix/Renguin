@@ -28,18 +28,21 @@ facilities. Native Haiku programs never touch any of this.
 ## Project status
 
 **Stage 4 code-complete, including signal handlers; Stage 5 (dynamic
-linking) loader in place; threads and futexes (stage 6) implemented. Waiting
-on the first boot on Haiku.**
+linking) loader in place; threads and futexes (stage 6) implemented; the
+terminal-program essentials of stage 7 (`/proc`, `poll`/`select`, the file
+system calls coreutils and busybox use) written. Waiting on the first boot
+on Haiku.**
 
 | Done | Waiting for first boot | Next |
 | --- | --- | --- |
+| Terminal essentials: a generated Linux `/proc` (process and system files, `fd/`, `task/`, `self`), `poll`/`ppoll`/`select`/`pselect6` with signal masks, `statx`, `statfs`, `chmod`/`chown`/`utimensat`, links, FIFOs, `sendfile`, `flock`, `sysinfo`, `getrusage`, `set*id` | busybox `ls`, `ps`, `top`, `df`, `free`, `stat`, `touch`; the ordered test series | `epoll`, `eventfd`, sockets |
 | Signals: handlers with Linux signal frames, `rt_sigreturn`, masks, `sigaltstack`, `sigsuspend`/`sigtimedwait`/`sigqueue`, Linux syscall-restart rules, interval timers and `alarm` | glibc `pthread_cancel`, `siglongjmp` from a fault handler | |
 | Threads: `clone(CLONE_THREAD)`, `clone3`, `futex` (wait/wake, bitsets, requeue, wake-op), robust lists, `set_tid_address` | glibc `pthread` programs: mutexes, condition variables, semaphores, barriers | |
 | Process creation: `fork`/`vfork`/process-style `clone`, `execve` (with `#!` scripts), `wait4` | Alpine's busybox shell running commands | |
-| Source-level research vs. FreeBSD + Haiku ([report](docs/research-report.md)) | Booting a patched Haiku and running the 16 tests ([guide](docs/TESTING.md)) | |
+| Source-level research vs. FreeBSD + Haiku ([report](docs/research-report.md)) | Booting a patched Haiku and running the 18 tests ([guide](docs/TESTING.md)) | |
 | Kernel ABI-personality hooks (patch, applies to current `master`) | Real static glibc programs (`printf`, `malloc`, stdio) | |
-| Linux ELF loader: static, static-PIE and dynamic (`ld-linux`/`ld-musl`), automatic Linux detection | Alpine's dynamically linked busybox from a Linux root | `poll`/`epoll`, sockets, `/proc` |
-| ~110 syscalls: memory, TLS, files and directories, descriptors, pipes, terminal `ioctl`s, ids, clocks, limits, `kill`/`tgkill` | | |
+| Linux ELF loader: static, static-PIE and dynamic (`ld-linux`/`ld-musl`), automatic Linux detection | Alpine's dynamically linked busybox from a Linux root | |
+| ~185 syscalls: memory, TLS, files and directories, descriptors, pipes, terminal `ioctl`s, ids, clocks, limits, `kill`/`tgkill` | | |
 | `/compat/linux`-style Linux root with FreeBSD-style path lookup | | |
 | Checked user-memory access; `load_image()` integration; `umask` | | |
 
@@ -115,11 +118,18 @@ haiku/src/add-ons/kernel/personalities/renguin/
   exec.cpp                     fork, vfork, execve, wait4
   threads.cpp futex.cpp        threads (clone/clone3), futexes, robust lists
   signal.cpp                   signal actions, masks, Linux signal frames, timers
+  procfs.cpp                   the Linux /proc, generated on demand
+  fsops.cpp                    statx, statfs, chmod/chown, times, links, sendfile
+  poll.cpp                     poll, ppoll, select, pselect6
+  sysinfo.cpp                  set*id, groups, sysinfo, rusage, scheduling
   path.cpp                     the Linux root ("/compat/linux") lookup
   usermem.cpp                  checked user-memory access, scratch space
   abi/                       Linux constants/tables generated from FreeBSD (BSD-2)
 tools/
-  haiku-test-install.sh      Builds and installs Renguin on a Haiku machine
+  haiku-test-install.sh      Builds and installs everything on a Haiku machine:
+                             kernel, module, tests, Alpine userland, `linux`
+  renguin-test-series.sh     Runs the checks on Haiku in order, level by level
+  linux-shell.sh             The `linux` command (a Linux shell under Renguin)
   test-install-script.sh     Tests that script on Linux with fake Haiku tools
   check-module.sh            Compiles everything against a Haiku checkout
   check-syscall-numbers.py   Checks syscall numbers against FreeBSD's table
@@ -137,7 +147,8 @@ On a Haiku x86-64 machine, one script builds and installs everything:
 
 ```sh
 ~/renguin-build/renguin/tools/haiku-test-install.sh    # then reboot
-cd ~/Desktop/renguin-tests && ./run-tests.sh .
+~/Desktop/renguin-tests/renguin-test-series.sh         # ordered checks
+linux                                                  # a Linux shell
 ```
 
 By hand, in short:
@@ -171,8 +182,9 @@ section 13):
    process creation and signals
 5. 🟨 Dynamic linking: interpreter loading and the Linux root done; needs
    testing with Alpine (musl) and Debian (glibc) userlands
-6. 🟨 Threads and futexes done; epoll, `/proc` next
-7. ⬜ Shells and command-line applications
+6. 🟨 Threads, futexes, `/proc` and `poll`/`select` done; `epoll`,
+   `eventfd` and sockets next
+7. 🟨 Shells and command-line applications: written, waiting for testing
 8. ⬜ GUI: GTK, Qt, SDL, D-Bus. Plan: Linux apps speak Wayland over a Unix
    socket to a native Haiku Wayland server that turns it into Haiku windows,
    building on X512's Haiku Wayland work and its socket transport. Needs

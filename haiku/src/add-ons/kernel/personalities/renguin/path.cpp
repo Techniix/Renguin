@@ -27,6 +27,7 @@
 
 #include "renguin.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include <KernelExport.h>
@@ -132,6 +133,19 @@ renguin_resolve_in_root(const char* linuxPath, uint32 flags, char* hostPath,
 		if (componentLength == 2 && component[0] == '.' && component[1] == '.') {
 			remove_last_component(resolved, &resolvedLength);
 			continue;
+		}
+
+		// /proc is generated (procfs.cpp), not looked up on disk: hand the
+		// rest of the path back for the caller to pass there. This is how
+		// a link such as /etc/mtab -> ../proc/self/mounts reaches it.
+		if (resolvedLength == 0 && componentLength == 4
+			&& memcmp(component, "proc", 4) == 0) {
+			int written = *rest != '\0'
+				? snprintf(hostPath, hostPathSize, "/proc/%s", rest)
+				: snprintf(hostPath, hostPathSize, "/proc");
+			if (written < 0 || (size_t)written >= hostPathSize)
+				return B_NAME_TOO_LONG;
+			return RENGUIN_STATUS_IN_PROC;
 		}
 
 		// candidate = root + resolved + "/" + component
@@ -270,9 +284,11 @@ renguin_get_user_path(uint64 userPath, uint32 flags, char* path,
 		return B_NO_MEMORY;
 	MemoryDeleter translatedDeleter(translated);
 
-	if (renguin_resolve_in_root(path, flags, translated, B_PATH_NAME_LENGTH)
-			== B_OK) {
+	status_t status = renguin_resolve_in_root(path, flags, translated,
+		B_PATH_NAME_LENGTH);
+	if (status == B_OK || status == RENGUIN_STATUS_IN_PROC) {
 		strlcpy(path, translated, pathSize);
+		return status;
 	}
 	// Otherwise use the path unchanged: it refers to Haiku's own tree.
 	return B_OK;
@@ -305,13 +321,12 @@ renguin_user_path(renguin_scratch* scratch, uint64 userPath, uint32 flags,
 
 	status_t status = renguin_get_user_path(userPath, flags, path,
 		B_PATH_NAME_LENGTH);
-	if (status != B_OK) {
+	if (status != B_OK && status != RENGUIN_STATUS_IN_PROC) {
 		*_status = status;
 		return 0;
 	}
 
 	uint64 copy = renguin_scratch_put(scratch, path, strlen(path) + 1);
-	if (copy == 0)
-		*_status = B_BAD_ADDRESS;
+	*_status = copy == 0 ? B_BAD_ADDRESS : status;
 	return copy;
 }

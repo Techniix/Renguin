@@ -551,7 +551,7 @@ push_value(addr_t& sp, uint64 value)
 */
 static status_t
 build_stack(Thread* thread, const foreign_exec_args* args,
-	const renguin_team* data, addr_t* _sp)
+	renguin_team* data, addr_t* _sp)
 {
 	Team* team = thread->team;
 	const uint32 argCount = args->arg_count;
@@ -578,18 +578,27 @@ build_stack(Thread* thread, const foreign_exec_args* args,
 	MemoryDeleter argvDeleter(argvAddr);
 	MemoryDeleter envpDeleter(envpAddr);
 
-	for (uint32 i = 0; i < envCount; i++) {
+	// Pushed last to first, so that both lists read front to back in memory,
+	// arguments below the environment, as on Linux (/proc/<pid>/cmdline and
+	// environ are these ranges).
+	addr_t envEnd = sp;
+	for (uint32 i = envCount; i-- > 0;) {
 		size_t len = strlen(envp[i]) + 1;
 		if (push_bytes(sp, envp[i], len) != B_OK)
 			return B_BAD_ADDRESS;
 		envpAddr[i] = sp;
 	}
-	for (uint32 i = 0; i < argCount; i++) {
+	addr_t envStart = sp;
+	for (uint32 i = argCount; i-- > 0;) {
 		size_t len = strlen(argv[i]) + 1;
 		if (push_bytes(sp, argv[i], len) != B_OK)
 			return B_BAD_ADDRESS;
 		argvAddr[i] = sp;
 	}
+	data->arg_start = sp;
+	data->arg_end = envStart;
+	data->env_start = envStart;
+	data->env_end = envEnd;
 
 	// The program's path as the Linux program sees it, for AT_EXECFN.
 	char* execfn = (char*)malloc(B_PATH_NAME_LENGTH);
@@ -715,6 +724,7 @@ renguin_load(foreign_exec_args* args)
 	data->app_image = -1;
 	strlcpy(data->exe_path, args->path, sizeof(data->exe_path));
 	data->umask = args->umask & 0777;
+	renguin_proc_init_team(data);
 
 	struct stat rootStat;
 	data->have_linux_root = vfs_read_stat(-1, RENGUIN_LINUX_ROOT, true,

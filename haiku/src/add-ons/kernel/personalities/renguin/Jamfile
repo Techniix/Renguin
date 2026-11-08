@@ -21,5 +21,9 @@ if $(TARGET_ARCH) = x86_64 {
 		threads.cpp
 		futex.cpp
 		signal.cpp
+		procfs.cpp
+		fsops.cpp
+		poll.cpp
+		sysinfo.cpp
 	;
 }

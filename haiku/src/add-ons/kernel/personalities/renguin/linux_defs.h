@@ -32,8 +32,12 @@
 #define LX_EFAULT		14
 #define LX_EEXIST		17
 #define LX_ENOTDIR		20
+#define LX_EISDIR		21
 #define LX_EINVAL		22
+#define LX_ENFILE		23
+#define LX_EMFILE		24
 #define LX_ENOTTY		25
+#define LX_ESPIPE		29
 #define LX_ERANGE		34
 #define LX_ENAMETOOLONG	36
 #define LX_ENOSYS		38
@@ -313,6 +317,13 @@ struct linux_timespec {
 struct linux_timeval {
 	int64	tv_sec;
 	int64	tv_usec;
+};
+
+// Linux struct pollfd (same layout as Haiku's; the event bits differ).
+struct linux_pollfd {
+	int32	fd;
+	int16	events;
+	int16	revents;
 };
 
 // Linux struct iovec.
